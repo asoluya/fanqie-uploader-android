@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.net.URLDecoder
 
 private val Bg = Color(0xFFFFF7F2)
 private val Card = Color.White
@@ -93,6 +94,54 @@ private const val WRITER_HOME_URL = "https://fanqienovel.com/main/writer"
 /** 从作家后台作品列表读到的一本书：书名 + 发布页链接（/main/writer/{bookId}/publish）。 */
 private data class BookOption(val name: String, val url: String, val bookId: String)
 
+// 卡片按钮/页签文案，不是书名（曾把「作品相关」读成书名）。
+private val GENERIC_BOOK_NAMES = setOf(
+    "作品相关", "章节相关", "本书相关", "书籍相关", "相关作品",
+    "作品管理", "章节管理", "作品信息", "作品详情", "章节详情",
+)
+
+/**
+ * 章节管理链接 /main/writer/chapter-manage/{bookId}&{URL编码书名}?type=1
+ * 的编码段解出来就是真书名；抓取 JS 已解，这里再兜一层，
+ * 旧版存错的「作品相关」+ 编码链接打开新版即自动纠正。
+ */
+private fun decodeBookNameFromUrl(url: String): String {
+    val seg = Regex("""/\d{10,}&([^/?#]+)""").find(url)?.groupValues?.get(1)
+        ?: Regex("""[?&](?:book_name|bookName|novel_name|novelName)=([^&#]+)""")
+            .find(url)?.groupValues?.get(1)
+        ?: return ""
+    var v = seg
+    repeat(2) {
+        val d = try { URLDecoder.decode(v, "UTF-8") } catch (_: Exception) { v }
+        if (d == v) return@repeat
+        v = d
+    }
+    return v.trim().takeIf { it.length in 2..60 && it !in GENERIC_BOOK_NAMES } ?: ""
+}
+
+private fun fixBookOption(b: BookOption): BookOption {
+    val decoded = decodeBookNameFromUrl(b.url)
+    val name = when {
+        decoded.isNotBlank() -> decoded
+        b.name.trim() in GENERIC_BOOK_NAMES -> ""
+        else -> b.name.trim()
+    }
+    val id = b.bookId.ifBlank {
+        Regex("""(?:chapter-manage|book-manage|manage|publish)/(\d{10,})""")
+            .find(b.url)?.groupValues?.get(1)
+            ?: Regex("""/(\d{10,})(?:&|/|$|\?)""").find(b.url)?.groupValues?.get(1)
+            ?: ""
+    }
+    val url = if (id.isNotBlank() &&
+        (b.url.contains("chapter-manage") || b.url.contains("/manage"))
+    ) {
+        "https://fanqienovel.com/main/writer/$id/publish"
+    } else {
+        b.url.trim()
+    }
+    return BookOption(name, url, id)
+}
+
 // 作品列表抓取：后台是 React SPA，书卡未必是 <a href>，所以多路并行——
 // ① 真链接（publish/manage/chapter）配卡片标题；② 卡片动作按钮
 // （章节管理/新建章节/继续创作）反推卡片书名；③ 页面 HTML 里内嵌的
@@ -103,22 +152,45 @@ private const val READ_BOOKS_JS = """
 (function(){try{
 var out=[],byKey={},byName={};
 function clean(t){return (t||'').replace(/\s+/g,' ').trim();}
+function decSeg(s){var v=s||'';
+  for(var i=0;i<2;i++){try{var d=decodeURIComponent(v.replace(/\+/g,' '));
+    if(d===v)break;v=d;}catch(e){break;}}
+  return clean(v);}
+// 章节管理链接形如 /main/writer/chapter-manage/{bookId}&{URL编码书名}?type=1，
+// 编码段解出来就是真书名（如「掌门别闭关，先还我三百万」），比卡片上
+// 抓到的按钮文案（「作品相关」之类）可靠得多，拿到就以它为准。
+function nameFromUrl(url){if(!url)return '';
+  var m=url.match(/\/\d{10,}&([^/?#]+)/);
+  if(m){var n=decSeg(m[1]);if(n&&!badName(n))return n;}
+  var q=url.match(/[?&](?:book_name|bookName|novel_name|novelName)=([^&#]+)/);
+  if(q){var n2=decSeg(q[1]);if(n2&&!badName(n2))return n2;}
+  return '';}
+function idFromUrl(url){if(!url)return '';
+  var m=url.match(/(?:chapter-manage|book-manage|manage|publish)\/(\d{10,})/)||
+    url.match(/\/writer\/(\d{10,})(?:&|\/|$|\?)/)||
+    url.match(/\/(\d{10,})(?:&|\/|$|\?)/)||
+    url.match(/[?&](?:book_id|bookId)=(\d{10,})/);
+  return m?m[1]:'';}
 function add(name,url,id){
   name=clean(name);url=clean(url);id=clean(id);
-  if(!id&&url){var m=url.match(/\/writer\/(\d{10,})(?:\/|$|\?)/)||
-    url.match(/[?&](?:book_id|bookId)=(\d{10,})/);if(m)id=m[1];}
+  var urlName=nameFromUrl(url);
+  if(urlName)name=urlName;
+  else if(badName(name))name='';
+  if(!id&&url)id=idFromUrl(url);
   if(url&&url.indexOf('http')!==0){try{url=new URL(url,location.href).href;}catch(e){}}
-  if(id&&/\/manage(\/|$|\?)/.test(url))
+  if(id&&(/chapter-manage/.test(url)||/\/manage(\/|$|\?)/.test(url)))
     url='https://fanqienovel.com/main/writer/'+id+'/publish';
   if(!url&&id)url='https://fanqienovel.com/main/writer/'+id+'/publish';
   if(!name&&!id)return;
   if(name&&byName[name]){var e0=byName[name];
     if(!e0.bookId&&id){e0.bookId=id;byKey[id]=e0;}
-    if((!e0.url||/\/manage/.test(e0.url))&&url)e0.url=url;return;}
+    if((!e0.url||/manage/.test(e0.url))&&url)e0.url=url;return;}
   var key=id||name||url;
   if(byKey[key]){var e1=byKey[key];
-    if(!e1.name&&name){e1.name=name;byName[name]=e1;}
-    if((!e1.url||/\/manage/.test(e1.url))&&url)e1.url=url;return;}
+    if(name&&(!e1.name||badName(e1.name)||urlName)){
+      if(e1.name&&byName[e1.name]===e1)delete byName[e1.name];
+      e1.name=name;byName[name]=e1;}
+    if((!e1.url||/manage/.test(e1.url))&&url)e1.url=url;return;}
   var o={name:name,url:url,bookId:id};byKey[key]=o;
   if(name)byName[name]=o;out.push(o);
 }
@@ -126,9 +198,13 @@ var BAD=['作品管理','章节管理','新建章节','创建章节','继续创�
 '删除','数据','收益','评论','设置','作家专区','作家后台','创建作品','新建作品',
 '全部作品','连载中','已完结','审核中','草稿箱','草稿','发布','下一步','登录',
 '验证码登录','扫码登录','首页','消息','通知','帮助','退出登录','短故事','小说',
-'作品','管理','查看','详情','更多','作品信息','签约','未签约','已签约'];
+'作品','管理','查看','详情','更多','作品信息','签约','未签约','已签约',
+'作品相关','章节相关','本书相关','书籍相关','相关作品','作品详情','章节详情',
+'作品设置','章节设置','作品数据','章节列表','作品列表','全部章节','已发布',
+'待发布','审核失败','定时发布','存稿箱','回收站'];
 function badName(t){t=clean(t);if(!t||t.length<2||t.length>60)return true;
   for(var i=0;i<BAD.length;i++)if(t===BAD[i])return true;
+  if(/^(作品|章节|本书|书籍|小说)(相关|信息|详情|管理|设置|数据|列表)?$/.test(t))return true;
   if(/^\d+$/.test(t))return true;
   if(/最新章节|更新于|累计|阅读量|收藏量|字数|章节数/.test(t))return true;
   return false;}
@@ -146,10 +222,15 @@ function titleFromCard(el){var n=el;
         var t=clean(c.innerText||c.textContent||'');
         if(badName(t))continue;
         var score=0;var cls=(c.className||'')+'';
-        if(/title|name/i.test(cls))score+=5;
+        // 书名在卡片标题处抓；「作品相关」这类按钮/页签文案已在 badName
+        // 拦掉，按钮/页签类元素再降权，免得抢过真标题。
+        if(/book[-_]?(title|name)|title|name/i.test(cls))score+=6;
+        if(/tab|btn|button|action|menu|nav|tag|label|status|operate/i.test(cls))score-=6;
+        if(c.tagName==='BUTTON')score-=6;
         if(/^H[1-4]$/.test(c.tagName))score+=4;
-        if(c.tagName==='A'||c.tagName==='STRONG'||c.tagName==='B')score+=2;
+        if(c.tagName==='STRONG'||c.tagName==='B')score+=2;
         if(t.length>=4&&t.length<=40)score+=2;
+        score+=Math.min(t.length,20)/10;
         if(score>bestScore){bestScore=score;best=t;}}
       if(best)return best;}
     n=n.parentElement;}
@@ -195,10 +276,11 @@ try{var seen=new WeakSet();var budget=30000;
          keys[w].indexOf('__reactInternalInstance')===0){
         try{scan(node[keys[w]],0);}catch(e){}}}}
 }catch(e){}
-// ⑤ 当前地址带 bookId
-var cur=location.href.match(/\/writer\/(\d{10,})(?:\/|$|\?)/);
-if(cur){var dt=clean(document.title||'').replace(/[-_|].*$/,'');
-  add(badName(dt)?'':dt,location.href,cur[1]);}
+// ⑤ 当前地址带 bookId（chapter-manage/{id}&{编码书名} 也认）
+var curId=idFromUrl(location.href);
+if(curId&&/chapter-manage|manage|publish/.test(location.href)){
+  var dt=clean(document.title||'').replace(/[-_|].*$/,'');
+  add(nameFromUrl(location.href)||(badName(dt)?'':dt),location.href,curId);}
 out.sort(function(a,b){
   return ((b.name?1:0)+(b.bookId?1:0))-((a.name?1:0)+(a.bookId?1:0));});
 var body=document.body?document.body.innerText:'';
@@ -497,8 +579,12 @@ private fun App() {
     var tab by remember { mutableStateOf(0) }
     var chapters by remember { mutableStateOf<List<Chapter>>(emptyList()) }
     var fileLabel by remember { mutableStateOf("未选择 txt（可多选，整本或一章一文件）") }
-    var bookName by remember { mutableStateOf(progress.savedBookName()) }
-    var publishUrl by remember { mutableStateOf(progress.savedPublishUrl()) }
+    // 旧版可能存了错书名（「作品相关」）+ 编码链接，打开即按链接解码纠正
+    val savedBook = remember {
+        fixBookOption(BookOption(progress.savedBookName(), progress.savedPublishUrl(), ""))
+    }
+    var bookName by remember { mutableStateOf(savedBook.name) }
+    var publishUrl by remember { mutableStateOf(savedBook.url) }
     var books by remember { mutableStateOf<List<BookOption>>(emptyList()) }
     var readingBooks by remember { mutableStateOf(false) }
     var bookReadMsg by remember { mutableStateOf("") }
@@ -547,10 +633,12 @@ private fun App() {
                     if (arr != null) {
                         found = (0 until arr.length()).mapNotNull { i ->
                             val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                            val b = BookOption(
-                                o.optString("name").trim(),
-                                o.optString("url").trim(),
-                                o.optString("bookId").trim(),
+                            val b = fixBookOption(
+                                BookOption(
+                                    o.optString("name").trim(),
+                                    o.optString("url").trim(),
+                                    o.optString("bookId").trim(),
+                                )
                             )
                             if (b.name.isBlank() && b.url.isBlank()) null else b
                         }
@@ -590,10 +678,10 @@ private fun App() {
         Handler(Looper.getMainLooper()).postDelayed({ poll() }, if (auto) 600 else 1800)
     }
 
-    // 切回上传页且书名/链接还空着时自动读一次（登录后回来即填好）
+    // 切回上传页且书名还空着（或存的是「作品相关」这类错名）时自动读一次
     LaunchedEffect(tab) {
         if (tab == 0 && !autoReadTried &&
-            bookName.isBlank() && publishUrl.isBlank()
+            (bookName.isBlank() || bookName.trim() in GENERIC_BOOK_NAMES)
         ) {
             autoReadTried = true
             readBooks(auto = true)
