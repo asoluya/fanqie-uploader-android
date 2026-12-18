@@ -2,12 +2,16 @@ package com.asoluya.fanqieup
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -155,8 +159,30 @@ private fun WebSettings.applyWriterSettings() {
     textZoom = 100
 }
 
+/**
+ * 当前弹窗层（window.open 的子 WebView）。选书/新建章节这类同站链接也走
+ * window.open，弹窗若没加载完就一直以空白层盖住主页面（选书后全白、
+ * 点刷新也没用，因为刷新的是底下主页面），所以弹窗必须可被 UI 主动关掉，
+ * 同站地址更要在加载开始就转回主 WebView，根本不让它盖层。
+ */
+private class PopupHolder {
+    var popup: WebView? = null
+    fun close() {
+        val p = popup ?: return
+        popup = null
+        (p.parent as? ViewGroup)?.removeView(p)
+        p.destroy()
+    }
+}
+
+private fun isFanqieUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = try { Uri.parse(url).host?.lowercase() } catch (_: Exception) { null }
+    return host == "fanqienovel.com" || host?.endsWith(".fanqienovel.com") == true
+}
+
 @SuppressLint("SetJavaScriptEnabled")
-private fun makeWebView(context: Context): WebView {
+private fun makeWebView(context: Context, popupHolder: PopupHolder): WebView {
     val web = WebView(context)
     web.layoutParams = ViewGroup.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -165,6 +191,8 @@ private fun makeWebView(context: Context): WebView {
     web.settings.applyWriterSettings()
     CookieManager.getInstance().setAcceptCookie(true)
     CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+    // 白屏自恢复只对同一地址试一次，免得真故障时无限刷新
+    val recoveredUrls = mutableSetOf<String>()
     web.webViewClient = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(
             view: WebView,
@@ -184,8 +212,55 @@ private fun makeWebView(context: Context): WebView {
                 { view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }, 800,
             )
             CookieManager.getInstance().flush()
+            // 选书跳章节管理页后整页全白：SPA 分包没拉下来/渲染没起来时
+            // body 是空的。等 2.5 秒还几乎没文字就自动重载一次（同地址只
+            // 试一次），不用用户对着白页点刷新猜。
+            if (isFanqieUrl(url) && !url.isNullOrBlank()) {
+                val target = url
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (view.url != target) return@postDelayed
+                    view.evaluateJavascript(
+                        "(function(){return document.body?" +
+                            "(document.body.innerText||'').trim().length:0})()",
+                    ) { value ->
+                        val len = value?.trim()?.toIntOrNull() ?: 0
+                        if (len < 10 && recoveredUrls.add(target)) {
+                            view.reload()
+                        }
+                    }
+                }, 2500)
+            }
         }
 
+        override fun doUpdateVisitedHistory(
+            view: WebView,
+            url: String?,
+            isReload: Boolean,
+        ) {
+            super.doUpdateVisitedHistory(view, url, isReload)
+            // SPA 内部路由（选书进章节管理）不走 onPageFinished，补注入
+            // viewport；脚本只在 content 不同时才改，不会点按中途重排版。
+            Handler(Looper.getMainLooper()).postDelayed(
+                { view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }, 300,
+            )
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            super.onReceivedError(view, request, error)
+            // 主框架加载失败会直接白屏：同地址自动重试一次
+            val url = request.url?.toString()
+            if (request.isForMainFrame && isFanqieUrl(url) &&
+                !url.isNullOrBlank() && recoveredUrls.add("err:$url")
+            ) {
+                Handler(Looper.getMainLooper()).postDelayed(
+                    { if (view.url == url) view.reload() }, 1200,
+                )
+            }
+        }
     }
     web.webChromeClient = object : WebChromeClient() {
         // 登录弹窗（window.open）：子 WebView 接住目标地址后转回主
@@ -205,10 +280,27 @@ private fun makeWebView(context: Context): WebView {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            // 新弹窗顶掉旧弹窗，免得空白层越叠越多
+            popupHolder.close()
+            popupHolder.popup = popup
             fun closePopup() {
-                (popup.parent as? ViewGroup)?.removeView(popup)
-                popup.destroy()
+                if (popupHolder.popup === popup) {
+                    popupHolder.close()
+                } else {
+                    (popup.parent as? ViewGroup)?.removeView(popup)
+                    popup.destroy()
+                }
             }
+            // 弹窗 6 秒还停在空白页（about:blank/没地址）就撤掉盖层，
+            // 别让它把主页面一直盖成全白
+            Handler(Looper.getMainLooper()).postDelayed({
+                val u = popup.url
+                if (popupHolder.popup === popup &&
+                    (u.isNullOrBlank() || u == "about:blank")
+                ) {
+                    closePopup()
+                }
+            }, 6000)
             popup.webChromeClient = object : WebChromeClient() {
                 override fun onCloseWindow(window: WebView?) {
                     closePopup()
@@ -220,16 +312,38 @@ private fun makeWebView(context: Context): WebView {
                     request: WebResourceRequest,
                 ): Boolean {
                     val scheme = request.url.scheme?.lowercase()
-                    return scheme != "http" && scheme != "https"
+                    if (scheme != "http" && scheme != "https") return true
+                    // 同站跳转（选书进章节管理、登录成功回后台）直接转回
+                    // 主 WebView，不让弹窗层盖住主页面变全白；只有第三方
+                    // 登录/验证码弹窗才真显示在上层。
+                    if (isFanqieUrl(request.url.toString())) {
+                        web.loadUrl(request.url.toString())
+                        closePopup()
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageStarted(
+                    popupView: WebView,
+                    url: String?,
+                    favicon: Bitmap?,
+                ) {
+                    super.onPageStarted(popupView, url, favicon)
+                    // window.open 的首个地址不走 shouldOverrideUrlLoading，
+                    // 在加载开始就拦：同站转回主页面并撤盖层，不等
+                    // onPageFinished（SPA 长连接下它可能迟迟不来，
+                    // 弹窗就一直空白盖着——选书后全白的根因）。
+                    if (isFanqieUrl(url) && !url.isNullOrBlank()) {
+                        web.loadUrl(url)
+                        closePopup()
+                    }
                 }
 
                 override fun onPageFinished(popupView: WebView, url: String?) {
                     super.onPageFinished(popupView, url)
                     popupView.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
-                    // 登录成功跳回作家后台：转回主 WebView 并关掉弹窗层
-                    if (!url.isNullOrBlank() &&
-                        url.contains("fanqienovel.com/main/writer")
-                    ) {
+                    if (isFanqieUrl(url) && !url.isNullOrBlank()) {
                         web.loadUrl(url)
                         closePopup()
                     }
@@ -258,7 +372,8 @@ private fun makeWebView(context: Context): WebView {
 @Composable
 private fun App() {
     val context = LocalContext.current
-    val webView = remember { makeWebView(context) }
+    val popupHolder = remember { PopupHolder() }
+    val webView = remember { makeWebView(context, popupHolder) }
     val progress = remember { PrefsProgress(context) }
     var tab by remember { mutableStateOf(0) }
     var chapters by remember { mutableStateOf<List<Chapter>>(emptyList()) }
@@ -309,9 +424,13 @@ private fun App() {
             Row(
                 Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = 12.dp)
             ) {
-                MiniBtn("刷新") { webView.reload() }
+                MiniBtn("关弹窗") { popupHolder.close() }
                 Spacer(Modifier.width(8.dp))
-                MiniBtn("作家专区") { webView.loadUrl(WRITER_HOME_URL) }
+                MiniBtn("刷新") { popupHolder.close(); webView.reload() }
+                Spacer(Modifier.width(8.dp))
+                MiniBtn("作家专区") {
+                    popupHolder.close(); webView.loadUrl(WRITER_HOME_URL)
+                }
             }
         }
         if (tab == 0) {
