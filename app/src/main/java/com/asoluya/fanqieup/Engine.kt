@@ -1,0 +1,398 @@
+package com.asoluya.fanqieup
+
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.webkit.WebView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.random.Random
+
+/**
+ * 上传引擎：复刻上游 fanqie-novel-auto-uploader 的原理——
+ * 持久登录态浏览器（安卓用 WebView + CookieManager）顺序打开作家后台，
+ * 逐章填章节号/标题/正文 → 下一步 → 处理发布提示/风险检测弹窗 →
+ * 发布设置（AI=否、超日限转定时）→ 确认发布 → 等成功反馈。
+ * 严格单线程、低速随机延时、失败有限重试、进度落盘断点续传。
+ */
+class UploadEngine(
+    private val webView: WebView,
+    private val log: (String) -> Unit,
+    private val onChapter: (index: Int, status: String) -> Unit,
+) {
+    @Volatile var stopped = false
+    private val main = Handler(Looper.getMainLooper())
+
+    data class Config(
+        val bookName: String = "",
+        val publishUrl: String = "",
+        val startIndex: Int = 1,
+        val minDelaySec: Double = 15.0,
+        val maxDelaySec: Double = 35.0,
+        val actionDelaySec: Double = 0.9,
+        val dailyLimit: Int = 50000,
+        val dryRun: Boolean = false,
+        val maxRetries: Int = 2,
+    )
+
+    interface Progress {
+        fun lastUploaded(): Int
+        fun markSuccess(index: Int)
+        fun dailyRemaining(dateKey: String, limit: Int): Int
+        fun consumeDaily(dateKey: String, chars: Int, limit: Int)
+    }
+
+    fun run(chapters: List<Chapter>, cfg: Config, progress: Progress) {
+        val start = maxOf(cfg.startIndex, progress.lastUploaded() + 1)
+        val pending = chapters.filter { it.index >= start }
+        if (pending.isEmpty()) {
+            log("没有待上传章节（起始第 $start 章，已超过解析结果或已全部传完）。")
+            return
+        }
+        log("待上传 ${pending.size} 章，从第 $start 章开始。")
+        var scheduleFloor: String? = null
+        for ((done, chapter) in pending.withIndex()) {
+            checkStop()
+            // 日限配额：今天不够就转定时（次日起连续排队）
+            val today = dateKey(0)
+            var scheduleAt: Pair<String, String>? = null
+            if (scheduleFloor != null || chapter.charCount > progress.dailyRemaining(today, cfg.dailyLimit)) {
+                var offset = 1
+                while (true) {
+                    val key = dateKey(offset)
+                    if (scheduleFloor == null || key >= scheduleFloor!!) {
+                        if (chapter.charCount <= progress.dailyRemaining(key, cfg.dailyLimit)) {
+                            scheduleAt = key to "00:00"
+                            scheduleFloor = key
+                            break
+                        }
+                    }
+                    offset++
+                    if (offset > 365) throw RuntimeException("未来一年内无可用字数配额")
+                }
+                log("第 ${chapter.index} 章超当日额度，转定时 ${scheduleAt!!.first} ${scheduleAt.second}")
+            }
+            onChapter(chapter.index, "上传中")
+            var lastError: Exception? = null
+            var ok = false
+            for (attempt in 1..(cfg.maxRetries + 1)) {
+                checkStop()
+                try {
+                    uploadSingle(chapter, cfg, scheduleAt)
+                    ok = true
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    if (stopped) throw e
+                    log("第 ${chapter.index} 章第 $attempt 次失败：${e.message}")
+                    if (attempt <= cfg.maxRetries) sleep(cfg.minDelaySec + attempt * 3)
+                }
+            }
+            if (!ok) {
+                onChapter(chapter.index, "失败")
+                throw RuntimeException("第 ${chapter.index} 章上传失败：${lastError?.message}")
+            }
+            val consumeKey = scheduleAt?.first ?: today
+            progress.consumeDaily(consumeKey, chapter.charCount, cfg.dailyLimit)
+            progress.markSuccess(chapter.index)
+            onChapter(chapter.index, if (scheduleAt != null) "已定时" else "成功")
+            log("第 ${chapter.index} 章完成：${chapter.title}")
+            if (done < pending.lastIndex) {
+                val delay = Random.nextDouble(cfg.minDelaySec, maxOf(cfg.minDelaySec, cfg.maxDelaySec))
+                log("节流等待 ${"%.1f".format(delay)}s（低并发防风控）")
+                sleep(delay)
+            }
+        }
+        log("全部上传完成。")
+    }
+
+    private fun uploadSingle(chapter: Chapter, cfg: Config, scheduleAt: Pair<String, String>?) {
+        ensureEditor(cfg)
+        // 已编辑/草稿提示：取消并清空平台自动填入
+        if (evalBool("return fq.hasText(['已编辑','继续编辑','未发布'])")) {
+            evalBool("return fq.clickText(['取消','放弃','关闭','不用了','重新创建'])")
+            sleep(cfg.actionDelaySec)
+        }
+        evalBool("fq.clearAll(); return true")
+        val filledNo = evalBool(
+            "return fq.setBySel(${jsArray(CHAPTER_NO_SEL)}, ${jsStr(chapter.number.toString())})"
+        )
+        if (filledNo) sleep(cfg.actionDelaySec)
+        val titleValue = if (filledNo && chapter.pureTitle.isNotEmpty()) chapter.pureTitle else chapter.title
+        if (!evalBool("return fq.setBySel(${jsArray(TITLE_SEL)}, ${jsStr(titleValue)})")) {
+            throw RuntimeException("未定位到标题输入框")
+        }
+        sleep(cfg.actionDelaySec)
+        if (!evalBool("return fq.setBySel(${jsArray(CONTENT_SEL)}, ${jsB64(chapter.content)})")) {
+            throw RuntimeException("未定位到正文输入框")
+        }
+        sleep(cfg.actionDelaySec)
+        if (cfg.dryRun) {
+            log("dry-run：已填好第 ${chapter.index} 章，未点发布。")
+            return
+        }
+        if (!evalBool("return fq.clickText(['下一步']) || fq.clickPrimary()")) {
+            throw RuntimeException("未定位到「下一步」按钮")
+        }
+        sleep(cfg.actionDelaySec)
+        advanceToPublishSettings(cfg)
+        handlePublishSettings(cfg, scheduleAt)
+        // 确认后等成功反馈 / 回到章节管理页
+        val deadline = System.currentTimeMillis() + 30_000
+        while (System.currentTimeMillis() < deadline) {
+            checkStop()
+            val state = evalStr("return fq.state()")
+            if (state.contains("success") || state.contains("manage")) return
+            if (state.contains("error")) throw RuntimeException("页面提示发布异常/超限，请看后台页面")
+            sleep(0.8)
+        }
+        throw RuntimeException("点击发布后未检测到成功提示")
+    }
+
+    /** 等编辑器就绪：管理页点新建章节、书目页点目标书、未登录时等待用户在后台页登录。 */
+    private fun ensureEditor(cfg: Config) {
+        val deadline = System.currentTimeMillis() + 600_000
+        var lastNav = 0L
+        var lastLog = 0L
+        while (System.currentTimeMillis() < deadline) {
+            checkStop()
+            val state = evalStr("return fq.state()")
+            if (state.contains("editor")) return
+            val now = System.currentTimeMillis()
+            if (state.contains("manage")) {
+                if (evalBool("return fq.clickText(['新建章节','创建章节'])")) {
+                    sleep(2.0); continue
+                }
+            }
+            if (now - lastNav > 12_000) {
+                lastNav = now
+                when {
+                    cfg.publishUrl.isNotBlank() && !state.contains("publish") ->
+                        navigate(cfg.publishUrl)
+                    cfg.bookName.isNotBlank() && evalBool(
+                        "return fq.clickText([${jsStr(cfg.bookName)}])"
+                    ) -> sleep(2.0)
+                    !state.contains("writer") ->
+                        navigate("https://fanqienovel.com/main/writer/book-manage")
+                }
+            }
+            if (now - lastLog > 10_000) {
+                lastLog = now
+                log("等待编辑器：若未登录，请切到「作家后台」页登录并打开目标书的创建章节页，程序会自动继续。")
+            }
+            sleep(1.0)
+        }
+        throw RuntimeException("等待登录/编辑器超时")
+    }
+
+    private fun advanceToPublishSettings(cfg: Config) {
+        val deadline = System.currentTimeMillis() + 40_000
+        while (System.currentTimeMillis() < deadline) {
+            checkStop()
+            if (evalBool("return fq.hasText(['发布设置'])")) return
+            var handled = false
+            if (evalBool("return fq.hasText(['发布提示','检测到你'])")) {
+                handled = evalBool(
+                    "return fq.clickText(['确定提交','提交','继续发布','去提交','继续','确定'])"
+                ) || handled
+            }
+            if (evalBool("return fq.hasText(['内容风险检测','是否进行内容风险检测'])")) {
+                handled = evalBool("return fq.clickText(['确定','确认','继续'])") || handled
+            }
+            if (!handled) sleep(0.5) else sleep(cfg.actionDelaySec)
+        }
+        throw RuntimeException("未能进入发布设置弹窗")
+    }
+
+    private fun handlePublishSettings(cfg: Config, scheduleAt: Pair<String, String>?) {
+        // 是否使用 AI = 否
+        evalBool("return fq.clickAiNo()")
+        sleep(cfg.actionDelaySec)
+        if (scheduleAt != null) {
+            evalBool("return fq.setSchedule(true, ${jsStr(scheduleAt.first)}, ${jsStr(scheduleAt.second)})")
+            sleep(cfg.actionDelaySec)
+        } else {
+            evalBool("return fq.setSchedule(false, '', '')")
+            sleep(cfg.actionDelaySec)
+        }
+        if (!evalBool("return fq.clickText(['确认发布','确认','提交'])")) {
+            throw RuntimeException("未定位到发布设置确认按钮")
+        }
+        sleep(cfg.actionDelaySec)
+    }
+
+    // ---------- WebView / JS 桥 ----------
+
+    private fun navigate(url: String) {
+        main.post { webView.loadUrl(url) }
+        sleep(2.5)
+    }
+
+    private fun evalStr(body: String): String {
+        val script = HELPER_JS + "\n(function(){ try { var r = (function(){ $body })(); " +
+            "return (r === undefined || r === null) ? '' : String(r); } catch(e) { return 'ERR:' + e; } })()"
+        val latch = CountDownLatch(1)
+        var result = ""
+        main.post {
+            webView.evaluateJavascript(script) { value ->
+                result = unquoteJs(value)
+                latch.countDown()
+            }
+        }
+        if (!latch.await(15, TimeUnit.SECONDS)) return ""
+        return result
+    }
+
+    private fun evalBool(body: String): Boolean = evalStr(body) == "true"
+
+    private fun unquoteJs(value: String?): String {
+        if (value == null || value == "null") return ""
+        var s = value
+        if (s.length >= 2 && s.first() == '"' && s.last() == '"') {
+            s = s.substring(1, s.length - 1)
+                .replace("\\\"", "\"").replace("\\n", "\n")
+                .replace("\\u003C", "<").replace("\\\\", "\\")
+        }
+        return s
+    }
+
+    private fun jsStr(s: String): String =
+        "'" + s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n") + "'"
+
+    private fun jsArray(items: List<String>): String =
+        "[" + items.joinToString(",") { jsStr(it) } + "]"
+
+    /** 正文走 Base64 进 JS，避免转义地狱。 */
+    private fun jsB64(s: String): String {
+        val b64 = Base64.encodeToString(s.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return "fq.b64('$b64')"
+    }
+
+    private fun dateKey(offsetDays: Int): String {
+        val cal = java.util.Calendar.getInstance()
+        cal.add(java.util.Calendar.DAY_OF_YEAR, offsetDays)
+        return "%04d-%02d-%02d".format(
+            cal.get(java.util.Calendar.YEAR),
+            cal.get(java.util.Calendar.MONTH) + 1,
+            cal.get(java.util.Calendar.DAY_OF_MONTH),
+        )
+    }
+
+    private fun sleep(sec: Double) {
+        var remain = (sec * 1000).toLong()
+        while (remain > 0) {
+            checkStop()
+            val step = minOf(remain, 250L)
+            Thread.sleep(step)
+            remain -= step
+        }
+    }
+
+    private fun checkStop() {
+        if (stopped) throw RuntimeException("已停止")
+    }
+
+    companion object {
+        private val CHAPTER_NO_SEL = listOf(
+            "input[placeholder*='章']", "input[aria-label*='章节']", "input[type='number']",
+        )
+        private val TITLE_SEL = listOf(
+            "input[placeholder*='标题']", "textarea[placeholder*='标题']",
+        )
+        private val CONTENT_SEL = listOf(
+            "textarea[placeholder*='正文']", "div[contenteditable='true']", ".ProseMirror",
+        )
+
+        // 页面自动化助手（选择器/文案同上游默认配置）
+        private const val HELPER_JS = """
+window.fq = window.fq || (function(){
+  function vis(el){ if(!el) return false; var r=el.getBoundingClientRect();
+    var st=getComputedStyle(el);
+    return r.width>0 && r.height>0 && st.display!=='none' && st.visibility!=='hidden'; }
+  function bySel(list){ for(var i=0;i<list.length;i++){
+      var els=document.querySelectorAll(list[i]);
+      for(var j=0;j<els.length;j++){ if(vis(els[j])) return els[j]; } }
+    return null; }
+  function allTextEls(){ return document.querySelectorAll(
+    'button,a,label,[role=button],[role=radio],span,div'); }
+  function byText(texts){ var els=allTextEls(); var best=null;
+    for(var t=0;t<texts.length;t++){
+      for(var i=0;i<els.length;i++){ var el=els[i];
+        if(!vis(el)) continue;
+        var txt=(el.innerText||el.textContent||'').trim();
+        if(txt===texts[t]){ if(el.tagName==='BUTTON'||el.tagName==='A') return el;
+          if(!best) best=el; } }
+      if(best) return best; }
+    return null; }
+  function setVal(el,val){ el.focus();
+    if(el.isContentEditable){
+      var sel=window.getSelection(); sel.selectAllChildren(el);
+      var ok=false;
+      try{ ok=document.execCommand('insertText',false,val); }catch(e){}
+      if(!ok){ el.textContent=val; }
+      el.dispatchEvent(new InputEvent('input',{bubbles:true}));
+    } else {
+      var proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype
+                                          : HTMLInputElement.prototype;
+      var setter=Object.getOwnPropertyDescriptor(proto,'value').set;
+      setter.call(el,val);
+      el.dispatchEvent(new Event('input',{bubbles:true}));
+      el.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    return true; }
+  return {
+    b64: function(s){ var bin=atob(s); var bytes=new Uint8Array(bin.length);
+      for(var i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+      return new TextDecoder('utf-8').decode(bytes); },
+    setBySel: function(list,val){ var el=bySel(list); return el ? setVal(el,val) : false; },
+    clearAll: function(){
+      var sels=["input[placeholder*='章']","input[placeholder*='标题']",
+        "textarea[placeholder*='正文']","div[contenteditable='true']",".ProseMirror"];
+      for(var i=0;i<sels.length;i++){ var el=bySel([sels[i]]);
+        if(el) setVal(el,''); }
+      return true; },
+    clickText: function(texts){ var el=byText(texts);
+      if(!el) return false; el.scrollIntoView({block:'center'}); el.click(); return true; },
+    clickPrimary: function(){ var el=bySel(['button.ant-btn-primary','button.arco-btn-primary']);
+      if(!el) return false; el.click(); return true; },
+    hasText: function(texts){ var body=document.body ? document.body.innerText : '';
+      for(var i=0;i<texts.length;i++){ if(body.indexOf(texts[i])>=0) return true; }
+      return false; },
+    clickAiNo: function(){
+      var labels=document.querySelectorAll('label,[role=radio]');
+      for(var i=0;i<labels.length;i++){ var el=labels[i];
+        if(vis(el) && (el.innerText||'').trim()==='否'){ el.click(); return true; } }
+      return false; },
+    setSchedule: function(on,date,time){
+      var sw=bySel(["[role='switch']","button[role='switch']"]);
+      if(sw){ var cur=sw.getAttribute('aria-checked')==='true' ||
+          (sw.className||'').indexOf('checked')>=0;
+        if(cur!==on) sw.click(); }
+      if(!on) return true;
+      var d=bySel(["input[placeholder*='日期']","input[placeholder*='YYYY']",
+                   "input[aria-label*='日期']"]);
+      if(d) setVal(d,date);
+      var t=bySel(["input[placeholder*='时间']","input[placeholder*='HH']",
+                   "input[aria-label*='时间']"]);
+      if(t) setVal(t,time);
+      var ok=byText(['确定']); if(ok) ok.click();
+      return true; },
+    state: function(){ var url=location.href; var body=document.body?document.body.innerText:'';
+      var parts=[url];
+      var title=bySel(["input[placeholder*='标题']","textarea[placeholder*='标题']"]);
+      var content=bySel(["textarea[placeholder*='正文']",
+        "div[contenteditable='true']",".ProseMirror"]);
+      if(title&&content) parts.push('editor');
+      if(url.indexOf('/chapter-manage/')>=0) parts.push('manage');
+      if(url.indexOf('/publish/')>=0) parts.push('publish');
+      if(url.indexOf('/main/writer')>=0) parts.push('writer');
+      var ok=['发布成功','保存成功','提交成功','已保存到云端'];
+      for(var i=0;i<ok.length;i++){ if(body.indexOf(ok[i])>=0) parts.push('success'); }
+      var err=['发布失败','请求过于频繁','操作过于频繁','超过当日上限','当日字数'];
+      for(var j=0;j<err.length;j++){ if(body.indexOf(err[j])>=0) parts.push('error'); }
+      return parts.join('|'); }
+  };
+})();
+"""
+    }
+}
