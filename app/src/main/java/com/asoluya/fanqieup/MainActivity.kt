@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -56,6 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import org.json.JSONObject
+import org.json.JSONTokener
 
 private val Bg = Color(0xFFFFF7F2)
 private val Card = Color.White
@@ -77,17 +80,133 @@ private class PrefsProgress(context: Context) : UploadEngine.Progress {
     override fun markSuccess(index: Int) {
         if (index > lastUploaded()) prefs.edit().putInt("last_uploaded", index).apply()
     }
-    override fun dailyRemaining(dateKey: String, limit: Int): Int =
-        prefs.getInt("remain_$dateKey", limit).coerceIn(0, limit)
-    override fun consumeDaily(dateKey: String, chars: Int, limit: Int) {
-        val left = (dailyRemaining(dateKey, limit) - chars).coerceAtLeast(0)
-        prefs.edit().putInt("remain_$dateKey", left).apply()
-    }
     fun resetProgress() = prefs.edit().remove("last_uploaded").apply()
+    fun savedBookName(): String = prefs.getString("book_name", "") ?: ""
+    fun savedPublishUrl(): String = prefs.getString("publish_url", "") ?: ""
+    fun saveBook(name: String, url: String) =
+        prefs.edit().putString("book_name", name).putString("publish_url", url).apply()
 }
 
 private const val WRITER_URL = "https://fanqienovel.com/main/writer/book-manage"
 private const val WRITER_HOME_URL = "https://fanqienovel.com/main/writer"
+
+/** 从作家后台作品列表读到的一本书：书名 + 发布页链接（/main/writer/{bookId}/publish）。 */
+private data class BookOption(val name: String, val url: String, val bookId: String)
+
+// 作品列表抓取：后台是 React SPA，书卡未必是 <a href>，所以多路并行——
+// ① 真链接（publish/manage/chapter）配卡片标题；② 卡片动作按钮
+// （章节管理/新建章节/继续创作）反推卡片书名；③ 页面 HTML 里内嵌的
+// book_name/book_id JSON；④ React props/fiber 里的数据对象；⑤ 当前
+// 地址本身带 bookId（已在某本书的管理/发布页）。拿到 bookId 就拼
+// 发布页链接 /main/writer/{id}/publish，manage 链接也转成 publish。
+private const val READ_BOOKS_JS = """
+(function(){try{
+var out=[],byKey={},byName={};
+function clean(t){return (t||'').replace(/\s+/g,' ').trim();}
+function add(name,url,id){
+  name=clean(name);url=clean(url);id=clean(id);
+  if(!id&&url){var m=url.match(/\/writer\/(\d{10,})(?:\/|$|\?)/)||
+    url.match(/[?&](?:book_id|bookId)=(\d{10,})/);if(m)id=m[1];}
+  if(url&&url.indexOf('http')!==0){try{url=new URL(url,location.href).href;}catch(e){}}
+  if(id&&/\/manage(\/|$|\?)/.test(url))
+    url='https://fanqienovel.com/main/writer/'+id+'/publish';
+  if(!url&&id)url='https://fanqienovel.com/main/writer/'+id+'/publish';
+  if(!name&&!id)return;
+  if(name&&byName[name]){var e0=byName[name];
+    if(!e0.bookId&&id){e0.bookId=id;byKey[id]=e0;}
+    if((!e0.url||/\/manage/.test(e0.url))&&url)e0.url=url;return;}
+  var key=id||name||url;
+  if(byKey[key]){var e1=byKey[key];
+    if(!e1.name&&name){e1.name=name;byName[name]=e1;}
+    if((!e1.url||/\/manage/.test(e1.url))&&url)e1.url=url;return;}
+  var o={name:name,url:url,bookId:id};byKey[key]=o;
+  if(name)byName[name]=o;out.push(o);
+}
+var BAD=['作品管理','章节管理','新建章节','创建章节','继续创作','编辑作品','编辑',
+'删除','数据','收益','评论','设置','作家专区','作家后台','创建作品','新建作品',
+'全部作品','连载中','已完结','审核中','草稿箱','草稿','发布','下一步','登录',
+'验证码登录','扫码登录','首页','消息','通知','帮助','退出登录','短故事','小说',
+'作品','管理','查看','详情','更多','作品信息','签约','未签约','已签约'];
+function badName(t){t=clean(t);if(!t||t.length<2||t.length>60)return true;
+  for(var i=0;i<BAD.length;i++)if(t===BAD[i])return true;
+  if(/^\d+$/.test(t))return true;
+  if(/最新章节|更新于|累计|阅读量|收藏量|字数|章节数/.test(t))return true;
+  return false;}
+function titleFromCard(el){var n=el;
+  for(var d=0;d<7&&n;d++){
+    var txt=clean(n.innerText||'');
+    if(txt.length>700)break;
+    var acts=(txt.match(/章节管理|新建章节|继续创作/g)||[]).length;
+    if(acts>1)break;
+    if(n.querySelectorAll){
+      var cands=n.querySelectorAll('[class*=title],[class*=Title],[class*=name],[class*=Name],h1,h2,h3,h4,strong,b,a,span,div');
+      var best='',bestScore=-1;
+      for(var i=0;i<cands.length;i++){var c=cands[i];
+        if(c.childElementCount>1)continue;
+        var t=clean(c.innerText||c.textContent||'');
+        if(badName(t))continue;
+        var score=0;var cls=(c.className||'')+'';
+        if(/title|name/i.test(cls))score+=5;
+        if(/^H[1-4]$/.test(c.tagName))score+=4;
+        if(c.tagName==='A'||c.tagName==='STRONG'||c.tagName==='B')score+=2;
+        if(t.length>=4&&t.length<=40)score+=2;
+        if(score>bestScore){bestScore=score;best=t;}}
+      if(best)return best;}
+    n=n.parentElement;}
+  return '';}
+// ① 真链接
+var links=document.querySelectorAll('a[href]');
+for(var i=0;i<links.length;i++){var href=links[i].href||'';
+  if(href.indexOf('/main/writer/')<0)continue;
+  if(/book-manage|\/create(\/|$|\?)/.test(href))continue;
+  if(!/publish|manage|chapter|book/.test(href))continue;
+  var lt=clean(links[i].innerText||'');
+  add(badName(lt)?titleFromCard(links[i]):lt,href,'');}
+// ② 卡片动作按钮反推书名
+var els=document.querySelectorAll('button,a,span,div');
+for(var j=0;j<els.length;j++){var t2=clean(els[j].innerText||'');
+  if(t2==='章节管理'||t2==='新建章节'||t2==='创建章节'||t2==='继续创作'){
+    var nm=titleFromCard(els[j]);if(nm)add(nm,'','');}}
+// ③ 内嵌 JSON 里的 book_name/book_id
+try{var html=document.documentElement.innerHTML.slice(0,3000000);
+  function dec(v){try{return JSON.parse('"'+v.replace(/"/g,'\\"')+'"');}catch(e){return v;}}
+  var re1=/"(?:book_name|bookName|novel_name|novelName)"\s*:\s*"([^"]{2,60})"[\s\S]{0,500}?"(?:book_id|bookId)"\s*:\s*"?(\d{10,})"?/g;
+  var re2=/"(?:book_id|bookId)"\s*:\s*"?(\d{10,})"?[\s\S]{0,500}?"(?:book_name|bookName|novel_name|novelName)"\s*:\s*"([^"]{2,60})"/g;
+  var mm;while((mm=re1.exec(html))!==null)add(dec(mm[1]),'',mm[2]);
+  while((mm=re2.exec(html))!==null)add(dec(mm[2]),'',mm[1]);
+}catch(e){}
+// ④ React props/fiber 数据对象
+try{var seen=new WeakSet();var budget=30000;
+  function scan(o,depth){if(!o||typeof o!=='object'||depth>6||budget--<=0)return;
+    if(seen.has(o))return;seen.add(o);
+    if(o instanceof Node)return;
+    var nm=o.book_name||o.bookName||o.novel_name||o.novelName||'';
+    var id=o.book_id||o.bookId||'';
+    if(nm&&id&&/^\d{10,}$/.test(id+'')&&!badName(nm+''))add(nm+'','',id+'');
+    if(Array.isArray(o)){for(var k=0;k<o.length&&k<60;k++)scan(o[k],depth+1);return;}
+    for(var key in o){if(key==='children'||key==='return'||key==='sibling'||
+      key==='stateNode'||key==='alternate')continue;
+      try{scan(o[key],depth+1);}catch(e){}}}
+  var all=document.querySelectorAll('*');
+  for(var q=0;q<all.length&&q<5000&&budget>0;q++){
+    var node=all[q];var keys=Object.keys(node);
+    for(var w=0;w<keys.length;w++){
+      if(keys[w].indexOf('__reactProps')===0||keys[w].indexOf('__reactFiber')===0||
+         keys[w].indexOf('__reactInternalInstance')===0){
+        try{scan(node[keys[w]],0);}catch(e){}}}}
+}catch(e){}
+// ⑤ 当前地址带 bookId
+var cur=location.href.match(/\/writer\/(\d{10,})(?:\/|$|\?)/);
+if(cur){var dt=clean(document.title||'').replace(/[-_|].*$/,'');
+  add(badName(dt)?'':dt,location.href,cur[1]);}
+out.sort(function(a,b){
+  return ((b.name?1:0)+(b.bookId?1:0))-((a.name?1:0)+(a.bookId?1:0));});
+var body=document.body?document.body.innerText:'';
+return JSON.stringify({url:location.href,
+  login:/验证码登录|扫码登录|获取验证码/.test(body),
+  books:out.slice(0,30)});
+}catch(e){return JSON.stringify({error:String(e),books:[]});}})();
+"""
 
 // 作家后台是桌面站：桌面 UA（纯 Chrome，不带 Edg/wv 标记，免得被站点按
 // 嵌入式 WebView 降级渲染）。页面自带 viewport 是 width=device-width +
@@ -378,8 +497,12 @@ private fun App() {
     var tab by remember { mutableStateOf(0) }
     var chapters by remember { mutableStateOf<List<Chapter>>(emptyList()) }
     var fileLabel by remember { mutableStateOf("未选择 txt（可多选，整本或一章一文件）") }
-    var bookName by remember { mutableStateOf("") }
-    var publishUrl by remember { mutableStateOf("") }
+    var bookName by remember { mutableStateOf(progress.savedBookName()) }
+    var publishUrl by remember { mutableStateOf(progress.savedPublishUrl()) }
+    var books by remember { mutableStateOf<List<BookOption>>(emptyList()) }
+    var readingBooks by remember { mutableStateOf(false) }
+    var bookReadMsg by remember { mutableStateOf("") }
+    var autoReadTried by remember { mutableStateOf(false) }
     var startIndex by remember { mutableStateOf("1") }
     var minDelay by remember { mutableStateOf("15") }
     var maxDelay by remember { mutableStateOf("35") }
@@ -392,6 +515,89 @@ private fun App() {
     fun log(msg: String) {
         logs.add(msg)
         if (logs.size > 300) logs.removeAt(0)
+    }
+
+    fun fillBook(book: BookOption) {
+        if (book.name.isNotBlank()) bookName = book.name
+        if (book.url.isNotBlank()) publishUrl = book.url
+        progress.saveBook(bookName.trim(), publishUrl.trim())
+    }
+
+    // 从作家后台作品列表读书名+发布页链接并填入。手动点按会先跳到
+    // 作品管理页再轮询抓取（SPA 渲染慢）；自动读只抓当前页，不抢页面。
+    fun readBooks(auto: Boolean) {
+        if (readingBooks || running) return
+        readingBooks = true
+        bookReadMsg = "正在从作家后台读取作品…"
+        val cur = webView.url ?: ""
+        if (!auto && !cur.contains("book-manage")) {
+            popupHolder.close()
+            webView.loadUrl(WRITER_URL)
+        }
+        val deadline = System.currentTimeMillis() + if (auto) 8_000 else 25_000
+        fun poll() {
+            webView.evaluateJavascript(READ_BOOKS_JS) { value ->
+                var found: List<BookOption> = emptyList()
+                var login = false
+                try {
+                    val raw = JSONTokener(value ?: "null").nextValue() as? String ?: ""
+                    val obj = JSONObject(raw)
+                    login = obj.optBoolean("login")
+                    val arr = obj.optJSONArray("books")
+                    if (arr != null) {
+                        found = (0 until arr.length()).mapNotNull { i ->
+                            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                            val b = BookOption(
+                                o.optString("name").trim(),
+                                o.optString("url").trim(),
+                                o.optString("bookId").trim(),
+                            )
+                            if (b.name.isBlank() && b.url.isBlank()) null else b
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                when {
+                    found.isNotEmpty() -> {
+                        readingBooks = false
+                        books = found
+                        val pick = found.firstOrNull { it.name == bookName.trim() }
+                            ?: found.first()
+                        fillBook(pick)
+                        bookReadMsg = if (found.size == 1) {
+                            "已读取并填入《${pick.name.ifBlank { "未命名作品" }}》"
+                        } else {
+                            "读到 ${found.size} 本，已填《${pick.name}》，点下方可切换"
+                        }
+                        log("已从作家后台读到 ${found.size} 本作品，填入《${pick.name}》 ${pick.url}")
+                    }
+                    login && System.currentTimeMillis() > deadline - 20_000 -> {
+                        readingBooks = false
+                        bookReadMsg = "还没登录：先切到「作家后台」登录，再回来点读取"
+                        if (!auto) log("读取作品失败：作家后台未登录。")
+                    }
+                    System.currentTimeMillis() < deadline -> {
+                        Handler(Looper.getMainLooper()).postDelayed({ poll() }, 1500)
+                    }
+                    else -> {
+                        readingBooks = false
+                        bookReadMsg = "没读到作品：确认已登录且后台有作品，再点一次读取"
+                        if (!auto) log("读取作品失败：作品列表为空或页面未加载完。")
+                    }
+                }
+            }
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ poll() }, if (auto) 600 else 1800)
+    }
+
+    // 切回上传页且书名/链接还空着时自动读一次（登录后回来即填好）
+    LaunchedEffect(tab) {
+        if (tab == 0 && !autoReadTried &&
+            bookName.isBlank() && publishUrl.isBlank()
+        ) {
+            autoReadTried = true
+            readBooks(auto = true)
+        }
     }
 
     val picker = rememberLauncherForActivityResult(
@@ -446,10 +652,45 @@ private fun App() {
                 Spacer(Modifier.height(14.dp))
                 Section("1 · 登录与选书") {
                     Text(
-                        "先切到下方「作家后台」登录，打开目标书（或直接填发布页链接）。" +
-                            "登录态会保存，下次免登。",
+                        "先切到下方「作家后台」登录，回本页会自动读作品列表填书名和链接；" +
+                            "没填上就点下面按钮重读。登录态会保存，下次免登。",
                         fontSize = 13.sp, color = Muted,
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Btn(
+                        if (readingBooks) "正在读取作品…" else "从作家后台读取书名和链接",
+                        accent = false,
+                    ) { readBooks(auto = false) }
+                    if (bookReadMsg.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(bookReadMsg, fontSize = 13.sp, color = Accent)
+                    }
+                    books.forEach { book ->
+                        val selected = book.name.isNotBlank() &&
+                            book.name == bookName.trim()
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                .background(Bg)
+                                .border(
+                                    1.dp,
+                                    if (selected) Accent else Line,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable { fillBook(book) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                (if (selected) "✓ " else "") +
+                                    book.name.ifBlank { "未命名作品" },
+                                fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                                color = Ink,
+                            )
+                            if (book.url.isNotBlank()) {
+                                Text(book.url, fontSize = 11.sp, color = Muted)
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     Field("书名（在作品管理页按书名点进）", bookName) { bookName = it }
                     Spacer(Modifier.height(8.dp))
@@ -480,7 +721,7 @@ private fun App() {
                                         status[ch.index] ?: "待传",
                                         fontSize = 12.sp,
                                         color = when (status[ch.index]) {
-                                            "成功", "已定时" -> Color(0xFF2E9E5B)
+                                            "成功" -> Color(0xFF2E9E5B)
                                             "失败" -> Color(0xFFD33A2C)
                                             "上传中" -> Accent
                                             else -> Muted
@@ -520,7 +761,7 @@ private fun App() {
                         )
                     }
                     Text(
-                        "日限默认 5 万字，超出自动转次日定时；发布设置自动选「是否使用AI=否」。",
+                        "不限字数，逐章直接发布；发布设置自动选「是否使用AI=否」。",
                         fontSize = 12.sp, color = Muted,
                     )
                 }
@@ -540,6 +781,7 @@ private fun App() {
                                         .post { status[idx] = st }
                                 },
                             )
+                            progress.saveBook(bookName.trim(), publishUrl.trim())
                             engine = eng
                             running = true
                             tab = 1 // 切到后台页看自动化过程/随时登录

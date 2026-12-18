@@ -12,7 +12,7 @@ import kotlin.random.Random
  * 上传引擎：复刻上游 fanqie-novel-auto-uploader 的原理——
  * 持久登录态浏览器（安卓用 WebView + CookieManager）顺序打开作家后台，
  * 逐章填章节号/标题/正文 → 下一步 → 处理发布提示/风险检测弹窗 →
- * 发布设置（AI=否、超日限转定时）→ 确认发布 → 等成功反馈。
+ * 发布设置（AI=否、不限字数直接发布）→ 确认发布 → 等成功反馈。
  * 严格单线程、低速随机延时、失败有限重试、进度落盘断点续传。
  */
 class UploadEngine(
@@ -30,7 +30,6 @@ class UploadEngine(
         val minDelaySec: Double = 15.0,
         val maxDelaySec: Double = 35.0,
         val actionDelaySec: Double = 0.9,
-        val dailyLimit: Int = 50000,
         val dryRun: Boolean = false,
         val maxRetries: Int = 2,
     )
@@ -38,8 +37,6 @@ class UploadEngine(
     interface Progress {
         fun lastUploaded(): Int
         fun markSuccess(index: Int)
-        fun dailyRemaining(dateKey: String, limit: Int): Int
-        fun consumeDaily(dateKey: String, chars: Int, limit: Int)
     }
 
     fun run(chapters: List<Chapter>, cfg: Config, progress: Progress) {
@@ -50,35 +47,15 @@ class UploadEngine(
             return
         }
         log("待上传 ${pending.size} 章，从第 $start 章开始。")
-        var scheduleFloor: String? = null
         for ((done, chapter) in pending.withIndex()) {
             checkStop()
-            // 日限配额：今天不够就转定时（次日起连续排队）
-            val today = dateKey(0)
-            var scheduleAt: Pair<String, String>? = null
-            if (scheduleFloor != null || chapter.charCount > progress.dailyRemaining(today, cfg.dailyLimit)) {
-                var offset = 1
-                while (true) {
-                    val key = dateKey(offset)
-                    if (scheduleFloor == null || key >= scheduleFloor!!) {
-                        if (chapter.charCount <= progress.dailyRemaining(key, cfg.dailyLimit)) {
-                            scheduleAt = key to "00:00"
-                            scheduleFloor = key
-                            break
-                        }
-                    }
-                    offset++
-                    if (offset > 365) throw RuntimeException("未来一年内无可用字数配额")
-                }
-                log("第 ${chapter.index} 章超当日额度，转定时 ${scheduleAt!!.first} ${scheduleAt.second}")
-            }
             onChapter(chapter.index, "上传中")
             var lastError: Exception? = null
             var ok = false
             for (attempt in 1..(cfg.maxRetries + 1)) {
                 checkStop()
                 try {
-                    uploadSingle(chapter, cfg, scheduleAt)
+                    uploadSingle(chapter, cfg)
                     ok = true
                     break
                 } catch (e: Exception) {
@@ -92,10 +69,8 @@ class UploadEngine(
                 onChapter(chapter.index, "失败")
                 throw RuntimeException("第 ${chapter.index} 章上传失败：${lastError?.message}")
             }
-            val consumeKey = scheduleAt?.first ?: today
-            progress.consumeDaily(consumeKey, chapter.charCount, cfg.dailyLimit)
             progress.markSuccess(chapter.index)
-            onChapter(chapter.index, if (scheduleAt != null) "已定时" else "成功")
+            onChapter(chapter.index, "成功")
             log("第 ${chapter.index} 章完成：${chapter.title}")
             if (done < pending.lastIndex) {
                 val delay = Random.nextDouble(cfg.minDelaySec, maxOf(cfg.minDelaySec, cfg.maxDelaySec))
@@ -106,7 +81,7 @@ class UploadEngine(
         log("全部上传完成。")
     }
 
-    private fun uploadSingle(chapter: Chapter, cfg: Config, scheduleAt: Pair<String, String>?) {
+    private fun uploadSingle(chapter: Chapter, cfg: Config) {
         ensureEditor(cfg)
         // 已编辑/草稿提示：取消并清空平台自动填入
         if (evalBool("return fq.hasText(['已编辑','继续编辑','未发布'])")) {
@@ -136,7 +111,7 @@ class UploadEngine(
         }
         sleep(cfg.actionDelaySec)
         advanceToPublishSettings(cfg)
-        handlePublishSettings(cfg, scheduleAt)
+        handlePublishSettings(cfg)
         // 确认后等成功反馈 / 回到章节管理页
         val deadline = System.currentTimeMillis() + 30_000
         while (System.currentTimeMillis() < deadline) {
@@ -204,17 +179,13 @@ class UploadEngine(
         throw RuntimeException("未能进入发布设置弹窗")
     }
 
-    private fun handlePublishSettings(cfg: Config, scheduleAt: Pair<String, String>?) {
+    private fun handlePublishSettings(cfg: Config) {
         // 是否使用 AI = 否
         evalBool("return fq.clickAiNo()")
         sleep(cfg.actionDelaySec)
-        if (scheduleAt != null) {
-            evalBool("return fq.setSchedule(true, ${jsStr(scheduleAt.first)}, ${jsStr(scheduleAt.second)})")
-            sleep(cfg.actionDelaySec)
-        } else {
-            evalBool("return fq.setSchedule(false, '', '')")
-            sleep(cfg.actionDelaySec)
-        }
+        // 不限字数：确保定时发布开关关闭，逐章直接发布
+        evalBool("return fq.setSchedule(false, '', '')")
+        sleep(cfg.actionDelaySec)
         if (!evalBool("return fq.clickText(['确认发布','确认','提交'])")) {
             throw RuntimeException("未定位到发布设置确认按钮")
         }
@@ -266,16 +237,6 @@ class UploadEngine(
     private fun jsB64(s: String): String {
         val b64 = Base64.encodeToString(s.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         return "fq.b64('$b64')"
-    }
-
-    private fun dateKey(offsetDays: Int): String {
-        val cal = java.util.Calendar.getInstance()
-        cal.add(java.util.Calendar.DAY_OF_YEAR, offsetDays)
-        return "%04d-%02d-%02d".format(
-            cal.get(java.util.Calendar.YEAR),
-            cal.get(java.util.Calendar.MONTH) + 1,
-            cal.get(java.util.Calendar.DAY_OF_MONTH),
-        )
     }
 
     private fun sleep(sec: Double) {
@@ -383,8 +344,8 @@ window.fq = window.fq || (function(){
       var content=bySel(["textarea[placeholder*='正文']",
         "div[contenteditable='true']",".ProseMirror"]);
       if(title&&content) parts.push('editor');
-      if(url.indexOf('/chapter-manage/')>=0) parts.push('manage');
-      if(url.indexOf('/publish/')>=0) parts.push('publish');
+      if(url.indexOf('/manage')>=0||url.indexOf('chapter-manage')>=0) parts.push('manage');
+      if(url.indexOf('/publish')>=0) parts.push('publish');
       if(url.indexOf('/main/writer')>=0) parts.push('writer');
       var ok=['发布成功','保存成功','提交成功','已保存到云端'];
       for(var i=0;i<ok.length;i++){ if(body.indexOf(ok[i])>=0) parts.push('success'); }
