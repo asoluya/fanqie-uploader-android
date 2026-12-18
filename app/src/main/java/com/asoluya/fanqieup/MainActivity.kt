@@ -94,12 +94,41 @@ private const val DESKTOP_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+// 1280 宽视口只给作家后台桌面布局用。登录弹窗在宽视口下被整页缩放，
+// 点按落点与视觉位置对不齐、「获取验证码」看着在那儿却点不中；弹窗出现时
+// 切回手机视口原生大小，弹窗关闭再恢复 1280。顺带唤醒手机号输入框的
+// React 校验状态（自动填充只填 DOM 值不触发 onChange 时，获取验证码按钮
+// 会一直是灰色禁用态，怎么点都没反应），并给按钮链路补 pointer-events。
 private const val DESKTOP_VIEWPORT_JS =
-    "(function(){try{var m=document.querySelector('meta[name=viewport]');" +
+    "(function(){try{" +
+    "function setVp(c){var m=document.querySelector('meta[name=viewport]');" +
     "if(!m){m=document.createElement('meta');m.name='viewport';" +
     "(document.head||document.documentElement).appendChild(m);}" +
-    "if(m.getAttribute('content')!=='width=1280'){" +
-    "m.setAttribute('content','width=1280');}" +
+    "if(m.getAttribute('content')!==c)m.setAttribute('content',c);}" +
+    "function wake(){var ins=document.querySelectorAll('input');" +
+    "for(var i=0;i<ins.length;i++){var el=ins[i];var v=(el.value||'').replace(/\\s/g,'');" +
+    "if(/^1\\d{10}$/.test(v)&&el.dataset.fqWoke!==v){el.dataset.fqWoke=v;" +
+    "try{var st=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;" +
+    "st.call(el,v);}catch(e){}" +
+    "el.dispatchEvent(new Event('input',{bubbles:true}));" +
+    "el.dispatchEvent(new Event('change',{bubbles:true}));" +
+    "el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));}}}" +
+    "function fixBtn(){var els=document.querySelectorAll('button,span,div,a');" +
+    "for(var i=0;i<els.length;i++){var t=(els[i].textContent||'').trim();" +
+    "if(t==='获取验证码'||t==='重新获取'){var n=els[i];" +
+    "for(var d=0;d<4&&n;d++){n.style.pointerEvents='auto';n=n.parentElement;}" +
+    "els[i].style.cursor='pointer';}}}" +
+    "function apply(){var txt=document.body?document.body.innerText:'';" +
+    "var login=txt.indexOf('验证码登录')>=0||txt.indexOf('获取验证码')>=0;" +
+    "if(login){setVp('width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes');" +
+    "wake();fixBtn();}" +
+    "else{setVp('width=1280,maximum-scale=5,user-scalable=yes');}}" +
+    "apply();" +
+    "if(!window.__fqVpFix){window.__fqVpFix=1;var timer=null;" +
+    "var ob=new MutationObserver(function(){clearTimeout(timer);" +
+    "timer=setTimeout(apply,300);});" +
+    "if(document.body)ob.observe(document.body,{childList:true,subtree:true});" +
+    "setInterval(apply,1500);}" +
     "}catch(e){}})();"
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -121,7 +150,7 @@ private fun WebSettings.applyWriterSettings() {
     allowContentAccess = true
     loadsImagesAutomatically = true
     // 登录 iframe/验证码等第三方资源有 http 混排时别整块拦掉
-    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
     cacheMode = WebSettings.LOAD_DEFAULT
     textZoom = 100
 }
@@ -157,14 +186,6 @@ private fun makeWebView(context: Context): WebView {
             CookieManager.getInstance().flush()
         }
 
-        override fun doUpdateVisitedHistory(
-            view: WebView,
-            url: String?,
-            isReload: Boolean,
-        ) {
-            super.doUpdateVisitedHistory(view, url, isReload)
-            view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
-        }
     }
     web.webChromeClient = object : WebChromeClient() {
         // 登录弹窗（window.open）：子 WebView 接住目标地址后转回主
@@ -180,36 +201,53 @@ private fun makeWebView(context: Context): WebView {
             val popup = WebView(view.context)
             popup.settings.applyWriterSettings()
             CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
+            popup.layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            fun closePopup() {
+                (popup.parent as? ViewGroup)?.removeView(popup)
+                popup.destroy()
+            }
+            popup.webChromeClient = object : WebChromeClient() {
+                override fun onCloseWindow(window: WebView?) {
+                    closePopup()
+                }
+            }
             popup.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     popupView: WebView,
                     request: WebResourceRequest,
                 ): Boolean {
-                    val url = request.url.toString()
-                    if (url.startsWith("http://") || url.startsWith("https://")) {
-                        web.loadUrl(url)
-                    }
-                    return true
+                    val scheme = request.url.scheme?.lowercase()
+                    return scheme != "http" && scheme != "https"
                 }
 
-                override fun onPageStarted(
-                    popupView: WebView,
-                    url: String?,
-                    favicon: android.graphics.Bitmap?,
-                ) {
-                    super.onPageStarted(popupView, url, favicon)
-                    if (!url.isNullOrBlank() && url != "about:blank" &&
-                        (url.startsWith("http://") || url.startsWith("https://"))
+                override fun onPageFinished(popupView: WebView, url: String?) {
+                    super.onPageFinished(popupView, url)
+                    popupView.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
+                    // 登录成功跳回作家后台：转回主 WebView 并关掉弹窗层
+                    if (!url.isNullOrBlank() &&
+                        url.contains("fanqienovel.com/main/writer")
                     ) {
                         web.loadUrl(url)
-                        popupView.stopLoading()
+                        closePopup()
                     }
                 }
             }
+            // 弹窗真显示在主 WebView 上层（验证码/登录弹窗点得中），
+            // 不再把地址转回主页面导致弹窗内容被吞、按钮点了没反应。
+            (web.parent as? ViewGroup)?.addView(popup)
             transport.webView = popup
             resultMsg.sendToTarget()
             return true
         }
+    }
+    web.isFocusable = true
+    web.isFocusableInTouchMode = true
+    web.setOnTouchListener { v, _ ->
+        if (!v.hasFocus()) v.requestFocus()
+        false
     }
     // 等挂到窗口并完成布局再加载：创建时宽高为 0 就 loadUrl，
     // overview 缩放按 0 宽算，首屏会缩成一条/空白。
