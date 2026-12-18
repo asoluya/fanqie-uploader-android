@@ -5,8 +5,11 @@ import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -79,28 +82,138 @@ private class PrefsProgress(context: Context) : UploadEngine.Progress {
     fun resetProgress() = prefs.edit().remove("last_uploaded").apply()
 }
 
+private const val WRITER_URL = "https://fanqienovel.com/main/writer/book-manage"
+private const val WRITER_HOME_URL = "https://fanqienovel.com/main/writer"
+
+// 作家后台是桌面站：桌面 UA（纯 Chrome，不带 Edg/wv 标记，免得被站点按
+// 嵌入式 WebView 降级渲染）。页面自带 viewport 是 width=device-width +
+// maximum-scale=1 + user-scalable=0，手机窄视口下桌面布局挤成一列、
+// 主体空白且禁缩放——加载后把 viewport 撑到 1280 宽视口整页缩放显示
+// （同 Ruda 发布页电脑模式），可双指放大点登录表单。
+private const val DESKTOP_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+private const val DESKTOP_VIEWPORT_JS =
+    "(function(){try{var m=document.querySelector('meta[name=viewport]');" +
+    "if(!m){m=document.createElement('meta');m.name='viewport';" +
+    "(document.head||document.documentElement).appendChild(m);}" +
+    "if(m.getAttribute('content')!=='width=1280'){" +
+    "m.setAttribute('content','width=1280');}" +
+    "}catch(e){}})();"
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun WebSettings.applyWriterSettings() {
+    javaScriptEnabled = true
+    domStorageEnabled = true
+    databaseEnabled = true
+    userAgentString = DESKTOP_UA
+    useWideViewPort = true
+    loadWithOverviewMode = true
+    setSupportZoom(true)
+    builtInZoomControls = true
+    displayZoomControls = false
+    // 登录走 SSO 弹窗/新窗口：不开这两项，window.open 被直接吞掉，
+    // 页面只剩空白主体（首版登录页空白的根因之一）。
+    javaScriptCanOpenWindowsAutomatically = true
+    setSupportMultipleWindows(true)
+    mediaPlaybackRequiresUserGesture = false
+    allowContentAccess = true
+    loadsImagesAutomatically = true
+    // 登录 iframe/验证码等第三方资源有 http 混排时别整块拦掉
+    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    cacheMode = WebSettings.LOAD_DEFAULT
+    textZoom = 100
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 private fun makeWebView(context: Context): WebView {
     val web = WebView(context)
-    web.settings.apply {
-        javaScriptEnabled = true
-        domStorageEnabled = true
-        databaseEnabled = true
-        // 桌面 UA + 宽视口：作家后台是桌面站（同上游 Edge 桌面浏览器原理）
-        userAgentString =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-        useWideViewPort = true
-        loadWithOverviewMode = true
-        setSupportZoom(true)
-        builtInZoomControls = true
-        displayZoomControls = false
-    }
+    web.layoutParams = ViewGroup.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT,
+    )
+    web.settings.applyWriterSettings()
     CookieManager.getInstance().setAcceptCookie(true)
     CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-    web.webViewClient = WebViewClient()
-    web.webChromeClient = WebChromeClient()
-    web.loadUrl("https://fanqienovel.com/main/writer/book-manage")
+    web.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(
+            view: WebView,
+            request: WebResourceRequest,
+        ): Boolean {
+            val scheme = request.url.scheme?.lowercase()
+            // http/https 留在 WebView 内；intent/snssdk 等拉起外部 App 的
+            // scheme 直接吞掉，避免 ERR_UNKNOWN_URL_SCHEME 整页变空白。
+            return scheme != "http" && scheme != "https"
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            super.onPageFinished(view, url)
+            view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
+            // SPA 渲染后可能重置 viewport，延迟补一次
+            view.postDelayed(
+                { view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }, 800,
+            )
+            CookieManager.getInstance().flush()
+        }
+
+        override fun doUpdateVisitedHistory(
+            view: WebView,
+            url: String?,
+            isReload: Boolean,
+        ) {
+            super.doUpdateVisitedHistory(view, url, isReload)
+            view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
+        }
+    }
+    web.webChromeClient = object : WebChromeClient() {
+        // 登录弹窗（window.open）：子 WebView 接住目标地址后转回主
+        // WebView 打开，登录流程不丢、登录态落在同一个 Cookie 罐里。
+        override fun onCreateWindow(
+            view: WebView,
+            isDialog: Boolean,
+            isUserGesture: Boolean,
+            resultMsg: android.os.Message?,
+        ): Boolean {
+            val transport = resultMsg?.obj as? WebView.WebViewTransport
+                ?: return false
+            val popup = WebView(view.context)
+            popup.settings.applyWriterSettings()
+            CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
+            popup.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    popupView: WebView,
+                    request: WebResourceRequest,
+                ): Boolean {
+                    val url = request.url.toString()
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        web.loadUrl(url)
+                    }
+                    return true
+                }
+
+                override fun onPageStarted(
+                    popupView: WebView,
+                    url: String?,
+                    favicon: android.graphics.Bitmap?,
+                ) {
+                    super.onPageStarted(popupView, url, favicon)
+                    if (!url.isNullOrBlank() && url != "about:blank" &&
+                        (url.startsWith("http://") || url.startsWith("https://"))
+                    ) {
+                        web.loadUrl(url)
+                        popupView.stopLoading()
+                    }
+                }
+            }
+            transport.webView = popup
+            resultMsg.sendToTarget()
+            return true
+        }
+    }
+    // 等挂到窗口并完成布局再加载：创建时宽高为 0 就 loadUrl，
+    // overview 缩放按 0 宽算，首屏会缩成一条/空白。
+    web.post { if (web.url.isNullOrBlank()) web.loadUrl(WRITER_URL) }
     return web
 }
 
@@ -153,6 +266,16 @@ private fun App() {
     Box(Modifier.fillMaxSize().background(Bg)) {
         // 作家后台 WebView 常驻（登录态持久），上传页盖在上面
         AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
+        if (tab == 1) {
+            // 后台页空白/卡住时自救：刷新当前页，或回作家专区入口重进登录
+            Row(
+                Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = 12.dp)
+            ) {
+                MiniBtn("刷新") { webView.reload() }
+                Spacer(Modifier.width(8.dp))
+                MiniBtn("作家专区") { webView.loadUrl(WRITER_HOME_URL) }
+            }
+        }
         if (tab == 0) {
             Column(
                 Modifier.fillMaxSize().background(Bg)
@@ -358,6 +481,19 @@ private fun Btn(text: String, accent: Boolean, onClick: () -> Unit) {
             text, fontSize = 15.sp, fontWeight = FontWeight.Bold,
             color = if (accent) Color.White else Ink,
         )
+    }
+}
+
+@Composable
+private fun MiniBtn(text: String, onClick: () -> Unit) {
+    Box(
+        Modifier.clip(RoundedCornerShape(999.dp))
+            .background(Accent)
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
     }
 }
 
