@@ -215,9 +215,18 @@ class UploadEngine(
         val deadline = System.currentTimeMillis() + 180_000
         var clickedFullCheck = false
         var loggedWaitingCheck = false
+        var waitedAfterDetection = false
         while (System.currentTimeMillis() < deadline) {
             checkStop()
-            if (evalBool("return fq.hasText(['发布设置'])")) return
+            if (evalBool("return fq.hasText(['发布设置'])")) {
+                // 检测完立刻进发布设置点确认会卡住：先停 5 秒再往下走。
+                if (clickedFullCheck && !waitedAfterDetection) {
+                    log("全面检测完成，等待 5 秒再进入发布设置…")
+                    sleep(5.0)
+                    waitedAfterDetection = true
+                }
+                return
+            }
             var handled = dismissVersionConflict(cfg)
             // 「请选择内容检测方式」弹窗：自动选全面检测（橙色按钮，精确文案
             // 「全面检测」，不会误点「仅基础检测」）。
@@ -238,6 +247,13 @@ class UploadEngine(
                 log("全面检测进行中，继续等待进入发布设置…")
             }
             if (evalBool("return fq.hasText(['发布提示','检测到你','检测完成','风险检测结果'])")) {
+                // 检测刚完成别立刻点下一步/提交，停 5 秒等页面状态同步，
+                // 否则会卡在发布设置弹窗点不动。
+                if (clickedFullCheck && !waitedAfterDetection) {
+                    log("全面检测完成，等待 5 秒再点下一步…")
+                    sleep(5.0)
+                    waitedAfterDetection = true
+                }
                 handled = evalBool(
                     "return fq.clickText(['确定提交','提交','继续发布','去提交','继续','确定'])"
                 ) || handled
@@ -251,13 +267,34 @@ class UploadEngine(
     }
 
     private fun handlePublishSettings(cfg: Config) {
-        // 是否使用 AI = 否
-        evalBool("return fq.clickAiNo()")
-        sleep(cfg.actionDelaySec)
+        // 是否使用 AI = 否：点完回读校验选中态，没选上重试，
+        // 校验不过宁可停下也不带错声明发布。
+        var aiNoSelected = false
+        for (attempt in 1..5) {
+            checkStop()
+            if (evalStr("return fq.aiNoState()") == "selected") {
+                aiNoSelected = true
+                break
+            }
+            evalBool("return fq.clickAiNo()")
+            sleep(cfg.actionDelaySec)
+        }
+        if (!aiNoSelected && evalStr("return fq.aiNoState()") == "selected") {
+            aiNoSelected = true
+        }
+        if (!aiNoSelected) {
+            throw RuntimeException("发布设置「是否使用AI」未能选上「否」，已停下未提交")
+        }
+        log("发布设置：是否使用AI=否 已确认。")
         // 不限字数：确保定时发布开关关闭，逐章直接发布
         evalBool("return fq.setSchedule(false, '', '')")
         sleep(cfg.actionDelaySec)
-        if (!evalBool("return fq.clickText(['确认发布','确认','提交'])")) {
+        // 检测完/发布设置打开后停 5 秒再确认提交，立刻点会卡在此弹窗。
+        log("发布设置已就绪，等待 5 秒再确认提交…")
+        sleep(5.0)
+        dismissVersionConflict(cfg)
+        // 按钮实际文案是「确认提交」，精确匹配必须带上它。
+        if (!evalBool("return fq.clickText(['确认提交','确认发布','确认','提交'])")) {
             throw RuntimeException("未定位到发布设置确认按钮")
         }
         sleep(cfg.actionDelaySec)
@@ -421,11 +458,24 @@ window.fq = window.fq || (function(){
     hasText: function(texts){ var body=document.body ? document.body.innerText : '';
       for(var i=0;i<texts.length;i++){ if(body.indexOf(texts[i])>=0) return true; }
       return false; },
-    clickAiNo: function(){
+    aiNoEl: function(){
       var labels=document.querySelectorAll('label,[role=radio]');
       for(var i=0;i<labels.length;i++){ var el=labels[i];
-        if(vis(el) && (el.innerText||'').trim()==='否'){ el.click(); return true; } }
-      return false; },
+        if(vis(el) && (el.innerText||'').trim()==='否') return el; }
+      return null; },
+    aiNoState: function(){ var el=this.aiNoEl(); if(!el) return 'notfound';
+      var input=el.querySelector ? el.querySelector('input[type=radio],input[type=checkbox]') : null;
+      if(input && input.checked) return 'selected';
+      if(el.getAttribute && el.getAttribute('aria-checked')==='true') return 'selected';
+      var cls=' '+(el.className||'')+' ';
+      var p=el.parentElement;
+      if(p) cls+=' '+(p.className||'')+' ';
+      if(/checked|selected|active/.test(cls)) return 'selected';
+      return 'unselected'; },
+    clickAiNo: function(){ var el=this.aiNoEl(); if(!el) return false;
+      if(this.aiNoState()==='selected') return true;
+      var input=el.querySelector ? el.querySelector('input[type=radio],input[type=checkbox]') : null;
+      (input||el).click(); return true; },
     setSchedule: function(on,date,time){
       var sw=bySel(["[role='switch']","button[role='switch']"]);
       if(sw){ var cur=sw.getAttribute('aria-checked')==='true' ||
