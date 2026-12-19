@@ -283,6 +283,7 @@ class UploadEngine(
             aiNoSelected = true
         }
         if (!aiNoSelected) {
+            log("AI=否 诊断：" + evalStr("return fq.aiNoDebug()"))
             throw RuntimeException("发布设置「是否使用AI」未能选上「否」，已停下未提交")
         }
         log("发布设置：是否使用AI=否 已确认。")
@@ -458,24 +459,107 @@ window.fq = window.fq || (function(){
     hasText: function(texts){ var body=document.body ? document.body.innerText : '';
       for(var i=0;i<texts.length;i++){ if(body.indexOf(texts[i])>=0) return true; }
       return false; },
-    aiNoEl: function(){
-      var labels=document.querySelectorAll('label,[role=radio]');
-      for(var i=0;i<labels.length;i++){ var el=labels[i];
-        if(vis(el) && (el.innerText||'').trim()==='否') return el; }
-      return null; },
-    aiNoState: function(){ var el=this.aiNoEl(); if(!el) return 'notfound';
-      var input=el.querySelector ? el.querySelector('input[type=radio],input[type=checkbox]') : null;
-      if(input && input.checked) return 'selected';
-      if(el.getAttribute && el.getAttribute('aria-checked')==='true') return 'selected';
-      var cls=' '+(el.className||'')+' ';
-      var p=el.parentElement;
-      if(p) cls+=' '+(p.className||'')+' ';
-      if(/checked|selected|active/.test(cls)) return 'selected';
+    aiRow: function(){
+      var els=document.querySelectorAll('span,div,label,p');
+      var best=null;
+      for(var i=0;i<els.length;i++){ var el=els[i];
+        if(!vis(el)) continue;
+        var t=(el.innerText||'').replace(/\s+/g,'');
+        if(t.indexOf('是否使用AI')>=0 && t.length<30){
+          if(!best || t.length<(best.innerText||'').replace(/\s+/g,'').length) best=el; } }
+      return best; },
+    aiOptionEl: function(word){
+      // 番茄发布设置的「是/否」未必是 label/radio，可能是普通 div/span
+      // 自绘单选。旧版只认 label,[role=radio]，找不到就永远选不上。
+      // 改为：在「是否使用AI」行附近找文本恰为该词的最小可见元素，
+      // 再上溯到可点击的选项容器（label/radio/带圆点子元素的那层）。
+      var row=this.aiRow();
+      var els=document.querySelectorAll('label,[role=radio],span,div,a,button');
+      var best=null, bestScore=-1e9;
+      for(var i=0;i<els.length;i++){ var el=els[i];
+        if(!vis(el)) continue;
+        if((el.innerText||'').trim()!==word) continue;
+        var r=el.getBoundingClientRect();
+        if(r.width>220 || r.height>80) continue;
+        var score=0;
+        if(el.tagName==='LABEL' || el.getAttribute('role')==='radio') score+=50;
+        score-=r.width/10;
+        if(row){ var rr=row.getBoundingClientRect();
+          score-=Math.abs(r.top-rr.top)/2;
+          var a=el, depth=0, common=false;
+          while(a && depth<8){ if(a.contains && a.contains(row)){ common=true; break; }
+            a=a.parentElement; depth++; }
+          if(common) score+=(8-depth)*20; }
+        if(score>bestScore){ bestScore=score; best=el; } }
+      if(!best) return null;
+      var node=best;
+      for(var d=0;d<4;d++){ var p=node.parentElement; if(!p) break;
+        var pt=(p.innerText||'').trim();
+        if(pt!==word) break;
+        node=p;
+        if(node.tagName==='LABEL' || node.getAttribute('role')==='radio') break; }
+      return node; },
+    aiNoEl: function(){ return this.aiOptionEl('否'); },
+    aiSelState: function(el){
+      if(!el) return 'notfound';
+      var nodes=[el], p=el.parentElement, d=0;
+      while(p && d<3){ nodes.push(p); p=p.parentElement; d++; }
+      var desc=el.querySelectorAll ? el.querySelectorAll('*') : [];
+      for(var i=0;i<desc.length;i++) nodes.push(desc[i]);
+      for(var n=0;n<nodes.length;n++){ var node=nodes[n];
+        if(node.tagName==='INPUT' && node.checked) return 'selected';
+        if(node.getAttribute && node.getAttribute('aria-checked')==='true')
+          return 'selected';
+        var cls=' '+((node.className&&node.className.baseVal!==undefined)
+          ? node.className.baseVal : (node.className||''))+' ';
+        if(/checked|selected|is-active|[-_]active[-_ ]/.test(cls)) return 'selected'; }
+      // 自绘圆点：选中时圆点/边框是橙红色，未选是灰色。比「是」更橙即选中。
+      function orangeScore(root){
+        var all=[root], ds=root.querySelectorAll?root.querySelectorAll('*'):[];
+        for(var i=0;i<ds.length;i++) all.push(ds[i]);
+        var best=0;
+        for(var j=0;j<all.length;j++){ var st=getComputedStyle(all[j]);
+          var cols=[st.backgroundColor, st.borderTopColor, st.color];
+          for(var c=0;c<cols.length;c++){ var m=/rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(cols[c]||'');
+            if(m){ var R=+m[1],G=+m[2],B=+m[3];
+              if(R>200 && G>40 && G<170 && B<110) best=Math.max(best,R-G); } } }
+        return best; }
+      var noScore=orangeScore(el);
+      var yesEl=this.aiOptionEl('是');
+      var yesScore=yesEl?orangeScore(yesEl):0;
+      if(noScore>60 && noScore>yesScore+30) return 'selected';
       return 'unselected'; },
+    aiNoState: function(){ return this.aiSelState(this.aiNoEl()); },
+    aiNoDebug: function(){ var el=this.aiNoEl();
+      if(!el) return 'notfound row='+(this.aiRow()?'yes':'no');
+      return el.tagName+'.'+(el.className||'')+' state='+this.aiNoState()+
+        ' html='+(el.outerHTML||'').slice(0,220); },
     clickAiNo: function(){ var el=this.aiNoEl(); if(!el) return false;
       if(this.aiNoState()==='selected') return true;
+      el.scrollIntoView({block:'center'});
+      var targets=[];
       var input=el.querySelector ? el.querySelector('input[type=radio],input[type=checkbox]') : null;
-      (input||el).click(); return true; },
+      if(input) targets.push(input);
+      targets.push(el);
+      var kids=el.querySelectorAll ? el.querySelectorAll('span,div') : [];
+      for(var i=0;i<kids.length;i++) targets.push(kids[i]);
+      if(el.htmlFor){ var f=document.getElementById(el.htmlFor); if(f) targets.push(f); }
+      // React 自绘单选常只认真实指针事件序列，裸 .click() 点不上；
+      // 逐个目标发 pointer/mouse 全套事件再补 .click()。
+      for(var t=0;t<targets.length;t++){ var tg=targets[t];
+        try{
+          var r=tg.getBoundingClientRect();
+          var opts={bubbles:true,cancelable:true,view:window,
+            clientX:r.left+r.width/2,clientY:r.top+r.height/2};
+          tg.dispatchEvent(new PointerEvent('pointerdown',opts));
+          tg.dispatchEvent(new MouseEvent('mousedown',opts));
+          tg.dispatchEvent(new PointerEvent('pointerup',opts));
+          tg.dispatchEvent(new MouseEvent('mouseup',opts));
+          tg.dispatchEvent(new MouseEvent('click',opts));
+        }catch(e){}
+        try{ tg.click(); }catch(e){}
+        if(this.aiNoState()==='selected') return true; }
+      return this.aiNoState()==='selected'; },
     setSchedule: function(on,date,time){
       var sw=bySel(["[role='switch']","button[role='switch']"]);
       if(sw){ var cur=sw.getAttribute('aria-checked')==='true' ||
