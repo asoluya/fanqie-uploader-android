@@ -146,12 +146,15 @@ class UploadEngine(
             throw RuntimeException("未定位到正文输入框")
         }
         sleep(cfg.actionDelaySec)
-        // 填完自动保存草稿时也可能弹版本冲突，先处理再走下一步
-        dismissVersionConflict(cfg)
         if (cfg.dryRun) {
             log("dry-run：已填好第 ${chapter.index} 章，未点发布。")
             return
         }
+        // 一切输入完停顿 5 秒等草稿同步到云端再点下一步，
+        // 立刻点下一步会和自动保存撞出「版本冲突提示」。
+        log("输入完成，等待 5 秒同步草稿…")
+        sleep(5.0)
+        dismissVersionConflict(cfg)
         if (!evalBool("return fq.clickText(['下一步']) || fq.clickPrimary()")) {
             throw RuntimeException("未定位到「下一步」按钮")
         }
