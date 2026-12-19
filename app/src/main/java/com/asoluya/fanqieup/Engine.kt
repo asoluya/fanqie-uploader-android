@@ -32,6 +32,10 @@ class UploadEngine(
         val actionDelaySec: Double = 0.9,
         val dryRun: Boolean = false,
         val maxRetries: Int = 2,
+        /** 全部上传：忽略起始章与断点进度，从解析到的第一章起逐章传完。 */
+        val uploadAll: Boolean = false,
+        /** 指定起始章：严格从 startIndex 开始，忽略断点进度（进度误记时用）。 */
+        val exactStart: Boolean = false,
     )
 
     interface Progress {
@@ -40,13 +44,26 @@ class UploadEngine(
     }
 
     fun run(chapters: List<Chapter>, cfg: Config, progress: Progress) {
-        val start = maxOf(cfg.startIndex, progress.lastUploaded() + 1)
-        val pending = chapters.filter { it.index >= start }
+        val sorted = chapters.sortedBy { it.index }
+        val start = when {
+            cfg.uploadAll -> sorted.firstOrNull()?.index ?: 1
+            cfg.exactStart -> cfg.startIndex
+            else -> maxOf(cfg.startIndex, progress.lastUploaded() + 1)
+        }
+        val pending = if (cfg.uploadAll) sorted else sorted.filter { it.index >= start }
         if (pending.isEmpty()) {
             log("没有待上传章节（起始第 $start 章，已超过解析结果或已全部传完）。")
             return
         }
-        log("待上传 ${pending.size} 章，从第 $start 章开始。")
+        if (cfg.uploadAll) {
+            log("全部上传：共 ${pending.size} 章，从第 $start 章起逐章传完" +
+                "（忽略起始章与已传进度，平台已有章节会重复发布）。")
+        } else if (cfg.exactStart) {
+            log("指定起始章：从第 $start 章开始传 ${pending.size} 章" +
+                "（忽略已传进度第 ${progress.lastUploaded()} 章）。")
+        } else {
+            log("待上传 ${pending.size} 章，从第 $start 章开始。")
+        }
         for ((done, chapter) in pending.withIndex()) {
             checkStop()
             onChapter(chapter.index, "上传中")
@@ -120,7 +137,7 @@ class UploadEngine(
         advanceToPublishSettings(cfg)
         handlePublishSettings(cfg)
         // 确认后等成功反馈 / 回到章节管理页
-        val deadline = System.currentTimeMillis() + 30_000
+        val deadline = System.currentTimeMillis() + 60_000
         while (System.currentTimeMillis() < deadline) {
             checkStop()
             val state = evalStr("return fq.state()")
@@ -168,12 +185,33 @@ class UploadEngine(
     }
 
     private fun advanceToPublishSettings(cfg: Config) {
-        val deadline = System.currentTimeMillis() + 40_000
+        // 全面检测可能耗时较长，给足等待；弹窗只点一次，避免重复触发检测。
+        val deadline = System.currentTimeMillis() + 180_000
+        var clickedFullCheck = false
+        var loggedWaitingCheck = false
         while (System.currentTimeMillis() < deadline) {
             checkStop()
             if (evalBool("return fq.hasText(['发布设置'])")) return
             var handled = false
-            if (evalBool("return fq.hasText(['发布提示','检测到你'])")) {
+            // 「请选择内容检测方式」弹窗：自动选全面检测（橙色按钮，精确文案
+            // 「全面检测」，不会误点「仅基础检测」）。
+            if (!clickedFullCheck && evalBool(
+                    "return fq.hasText(['请选择内容检测方式','全面检测','仅基础检测'])"
+                )
+            ) {
+                if (evalBool("return fq.clickText(['全面检测'])")) {
+                    clickedFullCheck = true
+                    handled = true
+                    log("内容检测弹窗：已自动选「全面检测」，等待检测完成…")
+                }
+            }
+            if (clickedFullCheck && !handled && !loggedWaitingCheck &&
+                evalBool("return fq.hasText(['检测中','正在检测','内容检测'])")
+            ) {
+                loggedWaitingCheck = true
+                log("全面检测进行中，继续等待进入发布设置…")
+            }
+            if (evalBool("return fq.hasText(['发布提示','检测到你','检测完成','风险检测结果'])")) {
                 handled = evalBool(
                     "return fq.clickText(['确定提交','提交','继续发布','去提交','继续','确定'])"
                 ) || handled
@@ -183,7 +221,7 @@ class UploadEngine(
             }
             if (!handled) sleep(0.5) else sleep(cfg.actionDelaySec)
         }
-        throw RuntimeException("未能进入发布设置弹窗")
+        throw RuntimeException("未能进入发布设置弹窗（全面检测可能超时或页面卡住）")
     }
 
     private fun handlePublishSettings(cfg: Config) {
@@ -385,7 +423,9 @@ window.fq = window.fq || (function(){
       if(url.indexOf('/manage')>=0||url.indexOf('chapter-manage')>=0) parts.push('manage');
       if(url.indexOf('/publish')>=0) parts.push('publish');
       if(url.indexOf('/main/writer')>=0) parts.push('writer');
-      var ok=['发布成功','保存成功','提交成功','已保存到云端'];
+      // 注意：不能把「已保存到云端/保存成功」当发布成功——那是编辑器
+      // 草稿自动保存，填完正文就常驻页面，会导致未发布也记进度跳章。
+      var ok=['发布成功','提交成功','章节发布成功'];
       for(var i=0;i<ok.length;i++){ if(body.indexOf(ok[i])>=0) parts.push('success'); }
       var err=['发布失败','请求过于频繁','操作过于频繁','超过当日上限','当日字数'];
       for(var j=0;j<err.length;j++){ if(body.indexOf(err[j])>=0) parts.push('error'); }

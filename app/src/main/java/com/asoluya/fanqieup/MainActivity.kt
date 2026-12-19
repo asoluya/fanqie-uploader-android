@@ -594,6 +594,7 @@ private fun App() {
     var maxDelay by remember { mutableStateOf("35") }
     var dryRun by remember { mutableStateOf(false) }
     var running by remember { mutableStateOf(false) }
+    var progressTick by remember { mutableStateOf(0) }
     var engine by remember { mutableStateOf<UploadEngine?>(null) }
     val logs = remember { mutableStateListOf<String>() }
     val status = remember { mutableStateMapOf<Int, String>() }
@@ -706,6 +707,48 @@ private fun App() {
                 fileLabel = "${files.size} 个文件 · 解析 ${parsed.size} 章 · " +
                     "共 ${parsed.sumOf { it.charCount }} 字"
                 log("已解析 ${parsed.size} 章。")
+            }
+        }.start()
+    }
+
+    // mode: 0=断点续传 2=从头传/全部上传（两个模式）
+    fun startUpload(mode: Int) {
+        if (running) return
+        if (chapters.isEmpty()) { log("先选 txt 文件。"); return }
+        val eng = UploadEngine(
+            webView,
+            log = { msg ->
+                android.os.Handler(android.os.Looper.getMainLooper())
+                    .post { log(msg) }
+            },
+            onChapter = { idx, st ->
+                android.os.Handler(android.os.Looper.getMainLooper())
+                    .post { status[idx] = st }
+            },
+        )
+        progress.saveBook(bookName.trim(), publishUrl.trim())
+        engine = eng
+        running = true
+        tab = 1 // 切到后台页看自动化过程/随时登录
+        val cfg = UploadEngine.Config(
+            bookName = bookName.trim(),
+            publishUrl = publishUrl.trim(),
+            startIndex = startIndex.toIntOrNull() ?: 1,
+            minDelaySec = minDelay.toDoubleOrNull() ?: 15.0,
+            maxDelaySec = maxDelay.toDoubleOrNull() ?: 35.0,
+            dryRun = dryRun,
+            uploadAll = mode == 2,
+            exactStart = mode == 1,
+        )
+        Thread {
+            try {
+                eng.run(chapters, cfg, progress)
+            } catch (e: Exception) {
+                android.os.Handler(android.os.Looper.getMainLooper())
+                    .post { log("结束：${e.message}") }
+            } finally {
+                android.os.Handler(android.os.Looper.getMainLooper())
+                    .post { running = false }
             }
         }.start()
     }
@@ -840,12 +883,10 @@ private fun App() {
                         Spacer(Modifier.width(8.dp))
                         Text("试填不发布（dry-run）", fontSize = 14.sp, color = Ink)
                         Spacer(Modifier.width(16.dp))
+                        // progressTick 变化时重读已传进度
                         Text(
-                            "重置进度（已传到第 ${progress.lastUploaded()} 章）",
+                            "已传进度：第 ${progressTick.let { progress.lastUploaded() }} 章",
                             fontSize = 13.sp, color = Accent,
-                            modifier = Modifier.clickable {
-                                progress.resetProgress(); log("进度已重置。")
-                            },
                         )
                     }
                     Text(
@@ -855,43 +896,25 @@ private fun App() {
                 }
                 Row {
                     Box(Modifier.weight(1f)) {
-                        Btn(if (running) "上传中…" else "开始上传", accent = true) {
-                            if (running) return@Btn
-                            if (chapters.isEmpty()) { log("先选 txt 文件。"); return@Btn }
-                            val eng = UploadEngine(
-                                webView,
-                                log = { msg ->
-                                    android.os.Handler(android.os.Looper.getMainLooper())
-                                        .post { log(msg) }
-                                },
-                                onChapter = { idx, st ->
-                                    android.os.Handler(android.os.Looper.getMainLooper())
-                                        .post { status[idx] = st }
-                                },
-                            )
-                            progress.saveBook(bookName.trim(), publishUrl.trim())
-                            engine = eng
-                            running = true
-                            tab = 1 // 切到后台页看自动化过程/随时登录
-                            val cfg = UploadEngine.Config(
-                                bookName = bookName.trim(),
-                                publishUrl = publishUrl.trim(),
-                                startIndex = startIndex.toIntOrNull() ?: 1,
-                                minDelaySec = minDelay.toDoubleOrNull() ?: 15.0,
-                                maxDelaySec = maxDelay.toDoubleOrNull() ?: 35.0,
-                                dryRun = dryRun,
-                            )
-                            Thread {
-                                try {
-                                    eng.run(chapters, cfg, progress)
-                                } catch (e: Exception) {
-                                    android.os.Handler(android.os.Looper.getMainLooper())
-                                        .post { log("结束：${e.message}") }
-                                } finally {
-                                    android.os.Handler(android.os.Looper.getMainLooper())
-                                        .post { running = false }
-                                }
-                            }.start()
+                        Btn(if (running) "上传中…" else "断点续传", accent = true) {
+                            startUpload(mode = 0)
+                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Box(Modifier.weight(1f)) {
+                        Btn(if (running) "上传中…" else "从头传（全部上传）", accent = true) {
+                            startUpload(mode = 2)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row {
+                    Box(Modifier.weight(1f)) {
+                        Btn("重置进度", accent = false) {
+                            progress.resetProgress()
+                            status.clear()
+                            progressTick++
+                            log("进度已重置：下次断点续传从第 1 章开始。")
                         }
                     }
                     Spacer(Modifier.width(10.dp))
@@ -899,6 +922,14 @@ private fun App() {
                         Btn("停止", accent = false) { engine?.stopped = true }
                     }
                 }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "两个模式：断点续传从已传进度下一章接着传；从头传忽略进度、" +
+                        "从第一章起传完部解析章节（平台已有章节会重复发布）。" +
+                        "进度误记先点重置进度，再断点续传或直接从头传。",
+                    fontSize = 12.sp, color = Muted,
+                )
+                Spacer(Modifier.height(12.dp))
                 Section("日志") {
                     if (logs.isEmpty()) {
                         Text("暂无日志", fontSize = 13.sp, color = Muted)
