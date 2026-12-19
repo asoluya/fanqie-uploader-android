@@ -89,11 +89,18 @@ class UploadEngine(
             sleep(cfg.actionDelaySec)
         }
         evalBool("fq.clearAll(); return true")
+        // 番茄序号框只收阿拉伯数字：第一章→序号填 1，标题只填纯章名
         val filledNo = evalBool(
-            "return fq.setBySel(${jsArray(CHAPTER_NO_SEL)}, ${jsStr(chapter.number.toString())})"
+            "return fq.setChapterNo(${jsStr(chapter.number.toString())})"
         )
-        if (filledNo) sleep(cfg.actionDelaySec)
-        val titleValue = if (filledNo && chapter.pureTitle.isNotEmpty()) chapter.pureTitle else chapter.title
+        if (!filledNo) throw RuntimeException("未定位到章节序号输入框（第__章的空位）")
+        sleep(cfg.actionDelaySec)
+        val noValue = evalStr("return fq.chapterNoValue()")
+        if (noValue != chapter.number.toString()) {
+            throw RuntimeException("章节序号填入后校验失败：期望 ${chapter.number}，实际「$noValue」")
+        }
+        val titleValue = chapter.pureTitle.ifEmpty { chapter.title }
+        log("填入序号 ${chapter.number}，标题「$titleValue」")
         if (!evalBool("return fq.setBySel(${jsArray(TITLE_SEL)}, ${jsStr(titleValue)})")) {
             throw RuntimeException("未定位到标题输入框")
         }
@@ -301,16 +308,47 @@ window.fq = window.fq || (function(){
       el.dispatchEvent(new Event('change',{bubbles:true}));
     }
     return true; }
+  function chapterNoEl(){
+    var title=bySel(["input[placeholder*='标题']","textarea[placeholder*='标题']"]);
+    var inputs=document.querySelectorAll('input'); var best=null; var bestScore=0;
+    for(var i=0;i<inputs.length;i++){ var el=inputs[i];
+      if(!vis(el)||el===title) continue;
+      var type=(el.type||'text').toLowerCase();
+      if(['checkbox','radio','file','hidden','button','submit','date','time'].indexOf(type)>=0) continue;
+      var ph=(el.placeholder||'')+' '+(el.getAttribute('aria-label')||'');
+      if(ph.indexOf('标题')>=0||ph.indexOf('搜索')>=0) continue;
+      var score=0;
+      if(/序号|章节号/.test(ph)) score+=100;
+      if(ph.indexOf('章')>=0) score+=60;
+      if(type==='number') score+=50;
+      var node=el;
+      for(var d=0;d<5&&node;d++){ node=node.parentElement; if(!node) break;
+        var t=(node.innerText||'').replace(/\s+/g,'');
+        if(t.length<=40&&t.indexOf('第')>=0&&t.indexOf('章')>=0){ score+=80; break; } }
+      var prev=el.previousSibling, next=el.nextSibling;
+      if(prev&&(prev.textContent||'').indexOf('第')>=0) score+=40;
+      if(next&&(next.textContent||'').indexOf('章')>=0) score+=40;
+      var r=el.getBoundingClientRect();
+      if(title&&(el.compareDocumentPosition(title)&Node.DOCUMENT_POSITION_FOLLOWING)){
+        score+=30; if(r.width<160) score+=20; }
+      if(score>bestScore){ bestScore=score; best=el; } }
+    return bestScore>0?best:null; }
   return {
     b64: function(s){ var bin=atob(s); var bytes=new Uint8Array(bin.length);
       for(var i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
       return new TextDecoder('utf-8').decode(bytes); },
     setBySel: function(list,val){ var el=bySel(list); return el ? setVal(el,val) : false; },
+    setChapterNo: function(val){ var el=chapterNoEl(); if(!el) return false;
+      setVal(el,val);
+      el.dispatchEvent(new InputEvent('input',{bubbles:true,data:val,inputType:'insertText'}));
+      el.blur(); return true; },
+    chapterNoValue: function(){ var el=chapterNoEl(); return el ? (el.value||'') : ''; },
     clearAll: function(){
       var sels=["input[placeholder*='章']","input[placeholder*='标题']",
         "textarea[placeholder*='正文']","div[contenteditable='true']",".ProseMirror"];
       for(var i=0;i<sels.length;i++){ var el=bySel([sels[i]]);
         if(el) setVal(el,''); }
+      var no=chapterNoEl(); if(no) setVal(no,'');
       return true; },
     clickText: function(texts){ var el=byText(texts);
       if(!el) return false; el.scrollIntoView({block:'center'}); el.click(); return true; },

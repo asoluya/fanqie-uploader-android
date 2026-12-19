@@ -12,11 +12,33 @@ data class Chapter(
     val pureTitle: String get() = splitTitle().second
 
     private fun splitTitle(): Pair<Int, String> {
-        val m = Regex("""^\s*第\s*0*([0-9]+)\s*章\s*(.*)$""").find(title)
+        val m = Regex("""^\s*第\s*([0-9]+|[零〇一二三四五六七八九十百千万两]+)\s*章\s*[：:、\-]?\s*(.*)$""").find(title)
             ?: return index to title
-        val n = m.groupValues[1].toIntOrNull() ?: index
+        val raw = m.groupValues[1]
+        val n = raw.toIntOrNull() ?: chineseNumberToInt(raw) ?: index
         return n to m.groupValues[2].trim()
     }
+}
+
+/** 中文数字转阿拉伯：第一章→1、第十一章→11、第一百零三章→103。番茄序号框只收阿拉伯数字。 */
+fun chineseNumberToInt(s: String): Int? {
+    val digits = mapOf('零' to 0, '〇' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3,
+        '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
+    val units = mapOf('十' to 10, '百' to 100, '千' to 1000)
+    var section = 0; var number = 0; var seen = false
+    for (c in s) {
+        when {
+            digits.containsKey(c) -> { number = digits[c]!!; seen = true }
+            units.containsKey(c) -> {
+                if (number == 0 && !seen) number = 1
+                section += number * units[c]!!; number = 0; seen = true
+            }
+            c == '万' -> { section = (section + number) * 10000; number = 0; seen = true }
+            else -> return null
+        }
+    }
+    val result = section + number
+    return if (seen && result > 0) result else null
 }
 
 private val CHAPTER_TITLE =
