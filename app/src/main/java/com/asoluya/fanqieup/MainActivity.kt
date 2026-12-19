@@ -579,6 +579,7 @@ private fun App() {
     var tab by remember { mutableStateOf(0) }
     var chapters by remember { mutableStateOf<List<Chapter>>(emptyList()) }
     var selected by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var startChapter by remember { mutableStateOf(1) }
     var fileLabel by remember { mutableStateOf("未选择 txt（可多选，整本或一章一文件）") }
     // 旧版可能存了错书名（「作品相关」）+ 编码链接，打开即按链接解码纠正
     val savedBook = remember {
@@ -705,6 +706,7 @@ private fun App() {
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 chapters = parsed
                 selected = parsed.map { it.index }.toSet() // 默认全选
+                startChapter = parsed.firstOrNull()?.index ?: 1
                 status.clear()
                 fileLabel = "${files.size} 个文件 · 解析 ${parsed.size} 章 · " +
                     "共 ${parsed.sumOf { it.charCount }} 字"
@@ -713,7 +715,7 @@ private fun App() {
         }.start()
     }
 
-    // mode: 0=断点续传 2=从头传/全部上传（两个模式）
+    // mode: 0=断点续传 2=从选中章开始传（两个模式，默认选中第一章即从头传）
     fun startUpload(mode: Int) {
         if (running) return
         if (chapters.isEmpty()) { log("先选 txt 文件。"); return }
@@ -736,12 +738,13 @@ private fun App() {
         val cfg = UploadEngine.Config(
             bookName = bookName.trim(),
             publishUrl = publishUrl.trim(),
-            startIndex = startIndex.toIntOrNull() ?: 1,
+            startIndex = if (mode == 2) startChapter
+                else startIndex.toIntOrNull() ?: 1,
             minDelaySec = minDelay.toDoubleOrNull() ?: 15.0,
             maxDelaySec = maxDelay.toDoubleOrNull() ?: 35.0,
             dryRun = dryRun,
-            uploadAll = mode == 2,
-            exactStart = mode == 1,
+            uploadAll = false,
+            exactStart = mode == 2,
             selectedIndices = selected,
         )
         Thread {
@@ -841,7 +844,7 @@ private fun App() {
                         Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "已选 ${selected.size}/${chapters.size} 章",
+                                "已选 ${selected.size}/${chapters.size} 章 · 起点第 $startChapter 章",
                                 fontSize = 13.sp, color = Accent,
                             )
                             Spacer(Modifier.width(16.dp))
@@ -867,14 +870,30 @@ private fun App() {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     CheckBox(ch.index in selected) { on ->
-                                        selected = if (on) selected + ch.index
-                                        else selected - ch.index
+                                        if (on) {
+                                            // 选章即定起点：从这章开始传，
+                                            // 这章及以后全部勾选
+                                            startChapter = ch.index
+                                            selected = chapters.map { it.index }
+                                                .filter { it >= ch.index }.toSet()
+                                        } else {
+                                            selected = selected - ch.index
+                                        }
                                     }
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        "${ch.index}. ${ch.title}",
-                                        fontSize = 13.sp, color = Ink,
-                                        modifier = Modifier.weight(1f),
+                                        (if (ch.index == startChapter) "▶ " else "") +
+                                            "${ch.index}. ${ch.title}",
+                                        fontSize = 13.sp,
+                                        color = if (ch.index == startChapter) Accent else Ink,
+                                        fontWeight = if (ch.index == startChapter)
+                                            FontWeight.Bold else FontWeight.Normal,
+                                        modifier = Modifier.weight(1f).clickable {
+                                            startChapter = ch.index
+                                            selected = chapters.map { it.index }
+                                                .filter { it >= ch.index }.toSet()
+                                            log("已选第 ${ch.index} 章为起点，从这章开始传。")
+                                        },
                                     )
                                     Text("${ch.charCount}字", fontSize = 12.sp, color = Muted)
                                     Spacer(Modifier.width(8.dp))
@@ -932,7 +951,7 @@ private fun App() {
                     }
                     Spacer(Modifier.width(10.dp))
                     Box(Modifier.weight(1f)) {
-                        Btn(if (running) "上传中…" else "从头传（全部上传）", accent = true) {
+                        Btn(if (running) "上传中…" else "从选中章开始传", accent = true) {
                             startUpload(mode = 2)
                         }
                     }
@@ -954,9 +973,9 @@ private fun App() {
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "两个模式：断点续传从已传进度下一章接着传；从头传忽略进度、" +
-                        "从第一章起传完部解析章节（平台已有章节会重复发布）。" +
-                        "进度误记先点重置进度，再断点续传或直接从头传。",
+                    "两个模式：断点续传从已传进度下一章接着传；点选某章（▶起点）" +
+                        "后点「从选中章开始传」，忽略进度从那章传到最后" +
+                        "（默认起点第一章即从头传/全部上传）。",
                     fontSize = 12.sp, color = Muted,
                 )
                 Spacer(Modifier.height(12.dp))
