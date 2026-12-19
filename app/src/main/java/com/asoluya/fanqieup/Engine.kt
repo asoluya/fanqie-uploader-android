@@ -101,8 +101,25 @@ class UploadEngine(
         log("全部上传完成。")
     }
 
+    /**
+     * 「版本冲突提示」弹窗：自动选「继续编辑本地」（橙色按钮，精确文案，
+     * 不会误点「选择云端版本」）。重传已存草稿的章节时编辑器会弹此窗，
+     * 不处理会一直挡住填表/下一步。返回是否点过。
+     */
+    private fun dismissVersionConflict(cfg: Config): Boolean {
+        if (!evalBool(
+                "return fq.hasText(['版本冲突提示','选择云端版本','继续编辑本地'])"
+            )
+        ) return false
+        if (!evalBool("return fq.clickText(['继续编辑本地'])")) return false
+        log("版本冲突弹窗：已自动选「继续编辑本地」。")
+        sleep(cfg.actionDelaySec)
+        return true
+    }
+
     private fun uploadSingle(chapter: Chapter, cfg: Config) {
         ensureEditor(cfg)
+        dismissVersionConflict(cfg)
         // 已编辑/草稿提示：取消并清空平台自动填入
         if (evalBool("return fq.hasText(['已编辑','继续编辑','未发布'])")) {
             evalBool("return fq.clickText(['取消','放弃','关闭','不用了','重新创建'])")
@@ -129,6 +146,8 @@ class UploadEngine(
             throw RuntimeException("未定位到正文输入框")
         }
         sleep(cfg.actionDelaySec)
+        // 填完自动保存草稿时也可能弹版本冲突，先处理再走下一步
+        dismissVersionConflict(cfg)
         if (cfg.dryRun) {
             log("dry-run：已填好第 ${chapter.index} 章，未点发布。")
             return
@@ -143,6 +162,7 @@ class UploadEngine(
         val deadline = System.currentTimeMillis() + 60_000
         while (System.currentTimeMillis() < deadline) {
             checkStop()
+            dismissVersionConflict(cfg)
             val state = evalStr("return fq.state()")
             if (state.contains("success") || state.contains("manage")) return
             if (state.contains("error")) throw RuntimeException("页面提示发布异常/超限，请看后台页面")
@@ -195,7 +215,7 @@ class UploadEngine(
         while (System.currentTimeMillis() < deadline) {
             checkStop()
             if (evalBool("return fq.hasText(['发布设置'])")) return
-            var handled = false
+            var handled = dismissVersionConflict(cfg)
             // 「请选择内容检测方式」弹窗：自动选全面检测（橙色按钮，精确文案
             // 「全面检测」，不会误点「仅基础检测」）。
             if (!clickedFullCheck && evalBool(
