@@ -36,6 +36,8 @@ class UploadEngine(
         val uploadAll: Boolean = false,
         /** 指定起始章：严格从 startIndex 开始，忽略断点进度（进度误记时用）。 */
         val exactStart: Boolean = false,
+        /** 勾选的章节顺序号；null=全部章节。续传/从头传都只传勾选的。 */
+        val selectedIndices: Set<Int>? = null,
     )
 
     interface Progress {
@@ -45,6 +47,7 @@ class UploadEngine(
 
     fun run(chapters: List<Chapter>, cfg: Config, progress: Progress) {
         val sorted = chapters.sortedBy { it.index }
+            .filter { cfg.selectedIndices == null || it.index in cfg.selectedIndices }
         val start = when {
             cfg.uploadAll -> sorted.firstOrNull()?.index ?: 1
             cfg.exactStart -> cfg.startIndex
@@ -52,7 +55,7 @@ class UploadEngine(
         }
         val pending = if (cfg.uploadAll) sorted else sorted.filter { it.index >= start }
         if (pending.isEmpty()) {
-            log("没有待上传章节（起始第 $start 章，已超过解析结果或已全部传完）。")
+            log("没有待上传章节（未勾选章节，或起始第 $start 章已超过解析结果/已全部传完）。")
             return
         }
         if (cfg.uploadAll) {

@@ -578,6 +578,7 @@ private fun App() {
     val progress = remember { PrefsProgress(context) }
     var tab by remember { mutableStateOf(0) }
     var chapters by remember { mutableStateOf<List<Chapter>>(emptyList()) }
+    var selected by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var fileLabel by remember { mutableStateOf("未选择 txt（可多选，整本或一章一文件）") }
     // 旧版可能存了错书名（「作品相关」）+ 编码链接，打开即按链接解码纠正
     val savedBook = remember {
@@ -703,6 +704,7 @@ private fun App() {
             val parsed = parseFiles(files)
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 chapters = parsed
+                selected = parsed.map { it.index }.toSet() // 默认全选
                 status.clear()
                 fileLabel = "${files.size} 个文件 · 解析 ${parsed.size} 章 · " +
                     "共 ${parsed.sumOf { it.charCount }} 字"
@@ -715,6 +717,7 @@ private fun App() {
     fun startUpload(mode: Int) {
         if (running) return
         if (chapters.isEmpty()) { log("先选 txt 文件。"); return }
+        if (selected.isEmpty()) { log("先勾选要上传的章节。"); return }
         val eng = UploadEngine(
             webView,
             log = { msg ->
@@ -739,6 +742,7 @@ private fun App() {
             dryRun = dryRun,
             uploadAll = mode == 2,
             exactStart = mode == 1,
+            selectedIndices = selected,
         )
         Thread {
             try {
@@ -835,12 +839,38 @@ private fun App() {
                     }
                     if (chapters.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "已选 ${selected.size}/${chapters.size} 章",
+                                fontSize = 13.sp, color = Accent,
+                            )
+                            Spacer(Modifier.width(16.dp))
+                            Text("全选", fontSize = 13.sp, color = Accent,
+                                modifier = Modifier.clickable {
+                                    selected = chapters.map { it.index }.toSet()
+                                })
+                            Spacer(Modifier.width(16.dp))
+                            Text("全不选", fontSize = 13.sp, color = Accent,
+                                modifier = Modifier.clickable { selected = emptySet() })
+                            Spacer(Modifier.width(16.dp))
+                            Text("反选", fontSize = 13.sp, color = Accent,
+                                modifier = Modifier.clickable {
+                                    selected = chapters.map { it.index }
+                                        .filter { it !in selected }.toSet()
+                                })
+                        }
+                        Spacer(Modifier.height(8.dp))
                         LazyColumn(Modifier.fillMaxWidth().height(220.dp)) {
                             items(chapters) { ch ->
                                 Row(
                                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    CheckBox(ch.index in selected) { on ->
+                                        selected = if (on) selected + ch.index
+                                        else selected - ch.index
+                                    }
+                                    Spacer(Modifier.width(8.dp))
                                     Text(
                                         "${ch.index}. ${ch.title}",
                                         fontSize = 13.sp, color = Ink,
